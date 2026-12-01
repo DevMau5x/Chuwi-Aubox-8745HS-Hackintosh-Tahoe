@@ -50,8 +50,10 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
   playback showed ~13% slower — that was video load, not the kext.)
 
 ## WiFi / BT
-- RTL8852BE via AirportRTW (native Tahoe). Scanning can be flaky (upstream #16/#17); direct
-  association works. BT experimental. For reliability swap to Intel AX210 (AirportItlwm), not AX211/AX201.
+- RTL8852BE via AirportRTW (native Tahoe) is **unreliable here**: loads but scan/association fail
+  (upstream #16/#17, -3905). Direct association also flaky. BT experimental.
+  **Recommend swapping to Intel AX210/AX200** (AirportItlwm + Intel BT kexts); avoid AX211/AX201 (CNVio2).
+  See [WIFI.md](WIFI.md). Ethernet RTL8125 is the reliable fallback.
 
 ## SMBIOS
 - `MacPro7,1` works (with RestrictEvents for the CPU name). MacBookPro16,1 also validated earlier.

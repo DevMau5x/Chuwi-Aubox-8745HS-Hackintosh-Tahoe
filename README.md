@@ -23,7 +23,7 @@ audio and S4 hibernate/wake.
 
 - **GPU acceleration** — Radeon 780M, Metal 3, desktop compositing (nullarc PhxBringup + PhxAccel + NVMTL Metal plugin).
 - **4K@60 + HiDPI** over the **full-size DisplayPort** (firmware GOP lights it; PhxAMDFB adopts). No tearing (K8 dbuf).
-- **WiFi** — RTL8852BE via `AirportRTW` (native Tahoe build).
+- **WiFi** — stock RTL8852BE via `AirportRTW` is **unreliable** (scan/assoc fails on Tahoe). **Swap to Intel AX210/AX200** — see [docs/WIFI.md](docs/WIFI.md). Ethernet (RTL8125) works.
 - **Audio** — built-in Conexant via `AppleALC alcid=21` + `SimpleHDA`; analog jack clean.
 - **Ethernet** — RTL8125 via `RTL812xLucy`.
 - **CPU** — proper P-state/idle (`AMDRyzenCPUPowerManagement` + `ryzenidle=1`), name shown as 8745HS (RestrictEvents).
@@ -43,7 +43,7 @@ audio and S4 hibernate/wake.
 ## Advice / recommended choices
 
 - **Display:** connect via the **full-size DisplayPort**, not HDMI, for 4K@60.
-- **WiFi:** RTL8852BE works with AirportRTW but is experimental. For reliability, swap the M.2 card to an **Intel AX210** (AirportItlwm) — *not* AX211/AX201 (CNVio2, won't work in an AMD slot).
+- **WiFi:** the stock RTL8852BE is unreliable on Tahoe. **Swap the M.2 2230 A/E card to an Intel AX210 (or AX200)** with AirportItlwm + Intel BT kexts — *not* AX211/AX201/AX411 (CNVio2, dead in an AMD slot). Full guide: [docs/WIFI.md](docs/WIFI.md).
 - **Audio:** use the analog jack, or a class-2 USB DAC. Full-speed class-1 USB speakers loop.
 - **Sleep:** S4 hibernate works; for stable video after wake use display-sleep only.
 - **BIOS:** set UMA Frame Buffer to **8G** (required for the GPU VRAM pool).
