@@ -1,0 +1,23 @@
+# Third-party components
+
+This snapshot bundles third-party binaries for reproducibility. All rights remain with their authors.
+
+| Component | Author / source | License |
+|---|---|---|
+| OpenCore, Lilu, VirtualSMC, AppleALC, NVMeFix, RestrictEvents, WhateverGreen deps | Acidanthera | BSD-3-Clause |
+| nullarc (PhxBringup/PhxAccel/NVMTL, Mesa RADV nvmtl) | luuumi-dev/nullarc | PolyForm-Noncommercial-1.0.0 (see nullarc LICENSES) |
+| hibernate-resume branch, WujieSleepPolicy, phxwake origin | QiRanChenk/nullarc / MECHREVO-WUJIE15XA | per repo |
+| HDMI main-head EDID / backlight / VRAM-pool fixes | pcdgck/gem12-tahoe-hackintosh | MIT (docs/config) |
+| vbl-timing / dbuf patch | izerok/k8-tahoe-hackintosh | per repo |
+| AirportRTW (RTL8852BE) | souissiak1-maker/AirportRTW | per repo (itlwm-derived, GPL-2.0 portions) |
+| SimpleHDA | laobamac/SimpleHDA | per repo |
+| AMDRyzenCPUPowerManagement | trulyspinach/SMCAMDProcessor | GPL-3.0 |
+| USBToolBox / UTBDefault | USBToolBox | per repo |
+| PhxXhciKick | kevin8717/TongFang-7840HS-Hackintosh | per repo |
+| WujieXhciIntx | QiRanChenk/MECHREVO | MIT |
+| RTL812xLucy | Realtek RTL8125 driver author | per repo |
+| AMFIPass | dhinakg/AMFIPass | per repo |
+| GPU firmware (gc_11_0_1, psp_13_0_4, sdma_6_0_1, dcn_3_1_4_dmcub) | linux-firmware (AMD) | AMD linux-firmware license |
+
+The merged PhxAccel/PhxBringup in this repo combine the above patches; see docs/NOTES.md for provenance.
+No Apple copyrighted material is included.
