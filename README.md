@@ -68,7 +68,7 @@ Library/Extensions/   PhxAccel.kext (prebuilt, hibernate-resume + dbuf + VRAM/ba
 PhxGPU/               (not bundled — download from nullarc v0.4.0 release; see docs/INSTALL.md)
 scripts/              GPU bring-up, wake, display, clock, kinst, phxctl, firmware, phxmode, dump-vbios
 LaunchDaemons/        local.phxboot / phxdisplay / phxwake / gpuclk / vtdecguard
-docs/                 INSTALL.md, NOTES.md (detailed findings + limitations)
+docs/                 INSTALL.md, NOTES.md, WIFI.md, SLEEP.md (findings + limitations)
 ```
 
 ## Credits
