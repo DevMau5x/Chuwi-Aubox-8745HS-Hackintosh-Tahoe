@@ -63,7 +63,8 @@ Reboot. The GPU bring-up runs at boot; check `/var/log/phxboot.log` ends with `d
 - WiFi: AirportRTW is in the EFI; join a network. For reliability consider an Intel AX210 swap.
 - Audio: `alcid=21` is set; built-in jack works. Full-speed USB DACs loop (see NOTES).
 - Sleep (S4): `sudo pmset -a hibernatemode 25 standby 0 autopoweroff 0 powernap 0`.
-  For stable video after wake, prefer display-sleep only: `sudo pmset -a disablesleep 1`.
+  **For stable video, never power-cycle the display:** `sudo pmset -a displaysleep 0 disablesleep 1`
+  (the display off/on cycle triggers a nullarc capture-surface crash; see NOTES).
 
 ## 7. Verify
 ```bash

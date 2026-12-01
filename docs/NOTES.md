@@ -26,11 +26,14 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
 - Firmware has no usable S3 (`_S3` renamed `XS3`); only S4 hibernate. Recipe: ACPI `XS3_`→`_S3_`,
   `WujieSleepPolicy.kext`, OC `HibernateMode=Auto`+`HibernateSkipsPicker`, `pmset hibernatemode 25 ...`,
   hibernate-resume kexts, `phxwake` daemon. Wake restores the desktop in ~4 s.
-- **Post-wake video crash**: a timer-driven capture pass SIGABRTs WindowServer
-  (`CaptureSurfaceMetal::Populate → MetalIOSurfaceBacking::PrepareForUse → MetalBacking::AbortWithTextureInfo`).
-  Tried `nvaccelfb=3` (scanout refresh), `=4` (aperture gate), `nvaccel_vm_sticky=1` — none fix it.
-  It is a post-hibernation IOSurface/capture-readback limitation. Workaround: display-sleep only
-  (`disablesleep 1`), or accept a compositor restart after wake.
+- **Post-wake video crash — trigger is the DISPLAY POWER-CYCLE, not hibernation.** Reproduces even with
+  system sleep disabled and the GPU on (display off→on / DarkWake). A timer-driven capture pass SIGABRTs
+  WindowServer (`CaptureSurfaceMetal::Populate → MetalIOSurfaceBacking::PrepareForUse →
+  MetalBacking::AbortWithTextureInfo`). Tried `nvaccelfb=3` (scanout), `=4` (aperture), `=2` (family sweep),
+  `nvaccel_vm_sticky=1`, and a display-wake daemon refresh: first display wake can be clean, but stale
+  capture-surface state accumulates across repeated display power-cycles and it crashes again. Userspace
+  cannot fully restore it; needs kext/Metal-plugin capture-surface restoration across display power states.
+  **Reliable workaround: never power-cycle the display** — `sudo pmset -a displaysleep 0 disablesleep 1`.
 
 ## USB audio (class-1 / Full-Speed DACs)
 - ADAM D3V enumerates Full-Speed (12 Mbps, bcdUSB 1.1), class-1 isochronous. Symptom: fast mini-loop.

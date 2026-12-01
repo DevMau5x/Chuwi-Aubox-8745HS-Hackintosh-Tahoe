@@ -35,7 +35,7 @@ audio and S4 hibernate/wake.
 - **HDMI is firmware-limited to HDMI 1.4 rates** (~300 MHz, width ≤1920). 4K/1440p over HDMI falls back to 800×600. **Use the DisplayPort for 4K.**
 - **USB-C video** goes through the USB4 router (NHI `1022:1669`) — no macOS driver. Unusable.
 - **USB audio (class-1 / Full-Speed DACs, e.g. ADAM D3V)**: fast looping/stutter on all ports and sample rates. Not fixed by INTx or CPU PM. Use the analog jack or a High-Speed/class-2 DAC.
-- **Post-wake video**: after hibernate/wake, resuming video can crash WindowServer (nullarc capture/readback limitation). Display-sleep-only (`disablesleep 1`) avoids it; see [docs/NOTES.md](docs/NOTES.md).
+- **Display power-cycle video crash**: turning the display off/on (even with the GPU on, no hibernation) can crash WindowServer when resuming video — a nullarc capture-surface limitation that accumulates across cycles. **Reliable fix: never sleep the display** (`sudo pmset -a displaysleep 0 disablesleep 1`). See [docs/NOTES.md](docs/NOTES.md).
 - **Bluetooth** on RTL8852BE: experimental/unreliable on Tahoe.
 - No hardware video decode (VCN), no AirDrop/AWDL (Realtek), no USB4 video.
 - nullarc is alpha: occasional process SIGKILL / shutdown stalls. Kill switch: `sudo touch /Users/Shared/gpu/phxboot-off && sudo reboot`.
