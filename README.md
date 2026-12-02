@@ -23,11 +23,11 @@ audio and S4 hibernate/wake.
 
 - **GPU acceleration** — Radeon 780M, Metal 3, desktop compositing (nullarc PhxBringup + PhxAccel + NVMTL Metal plugin).
 - **4K@60 + HiDPI** over the **full-size DisplayPort** (firmware GOP lights it; PhxAMDFB adopts). No tearing (K8 dbuf).
-- **WiFi** — stock RTL8852BE via `AirportRTW` is **unreliable** (scan/assoc fails on Tahoe). **Swap to Intel AX210/AX200** — see [docs/WIFI.md](docs/WIFI.md). Ethernet (RTL8125) works.
+- **WiFi** — the stock RTL8852BE **does not work on Tahoe**: `AirportRTW` loads but scan/association fails. **Swap to Intel AX210/AX200** — see [docs/WIFI.md](docs/WIFI.md). Ethernet (RTL8125) works.
 - **Audio** — built-in Conexant via `AppleALC alcid=21` + `SimpleHDA`; analog jack clean.
 - **Ethernet** — RTL8125 via `RTL812xLucy`.
 - **CPU** — name shown as 8745HS (RestrictEvents). AMD PM kext (`AMDRyzenCPUPowerManagement`+`ryzenidle=1`) was tested and **removed** (no benefit, caused issues); dummy PM is stable.
-- **S4 hibernate + wake** — desktop restores in ~4 s (`WujieSleepPolicy` + hibernate-resume kexts + `phxwake`).
+- **S4 hibernate + wake** — desktop restores in ~4 s (`WujieSleepPolicy` + hibernate-resume kexts + `phxwake`). Verified end-to-end: same WindowServer process across the cycle (true RAM restore), identical 4K mode, wake gate open, zero dbuf timeouts, and **graphics performance unchanged** (52–59 fps after wake vs 57 before). See [docs/SLEEP.md](docs/SLEEP.md).
 - USB, NVMe, sleep of the display.
 
 ## What doesn't work / caveats
@@ -35,7 +35,7 @@ audio and S4 hibernate/wake.
 - **HDMI is firmware-limited to HDMI 1.4 rates** (~300 MHz, width ≤1920). 4K/1440p over HDMI falls back to 800×600. **Use the DisplayPort for 4K.**
 - **USB-C video** goes through the USB4 router (NHI `1022:1669`) — no macOS driver. Unusable.
 - **USB audio (class-1 / Full-Speed DACs, e.g. ADAM D3V)**: fast looping/stutter on all ports and sample rates. Not fixed by INTx or CPU PM. Use the analog jack or a High-Speed/class-2 DAC.
-- **Display power-cycle video crash**: turning the display off/on (even with the GPU on, no hibernation) can crash WindowServer when resuming video — a nullarc capture-surface limitation that accumulates across cycles. **Reliable fix: never sleep the display** (`sudo pmset -a displaysleep 0 disablesleep 1`). See [docs/NOTES.md](docs/NOTES.md).
+- **Display power-cycle capture crash**: turning the display off/on repeatedly accumulates WindowServer's full-screen 4K capture surfaces (~570 MB per cycle) until both GPU memory pools refuse, giving a nil texture and a SkyLight `SIGABRT`. It is **not** a hibernation bug and **not** fixed by raising the pool caps — that only postpones it (2 GiB GTT → ~5 cycles, 3 GiB → ~12). **Avoid power-cycling the display**: `sudo pmset -a displaysleep 0`. Full measurements and ruled-out hypotheses: [docs/SLEEP.md](docs/SLEEP.md).
 - **Bluetooth** on RTL8852BE: experimental/unreliable on Tahoe.
 - No hardware video decode (VCN), no AirDrop/AWDL (Realtek), no USB4 video.
 - nullarc is alpha: occasional process SIGKILL / shutdown stalls. Kill switch: `sudo touch /Users/Shared/gpu/phxboot-off && sudo reboot`.
@@ -43,9 +43,9 @@ audio and S4 hibernate/wake.
 ## Advice / recommended choices
 
 - **Display:** connect via the **full-size DisplayPort**, not HDMI, for 4K@60.
-- **WiFi:** the stock RTL8852BE is unreliable on Tahoe. **Swap the M.2 2230 A/E card to an Intel AX210 (or AX200)** with AirportItlwm + Intel BT kexts — *not* AX211/AX201/AX411 (CNVio2, dead in an AMD slot). Full guide: [docs/WIFI.md](docs/WIFI.md).
+- **WiFi:** the stock RTL8852BE **does not work on Tahoe** — the kext loads but scanning/joining fails, and no setting fixes it. **Swap the M.2 2230 A/E card to an Intel AX210 (or AX200)** with AirportItlwm + Intel BT kexts — *not* AX211/AX201/AX411 (CNVio2, dead in an AMD slot). Identify any replacement by its **PCI ID**, not its marketing name. Full guide: [docs/WIFI.md](docs/WIFI.md).
 - **Audio:** use the analog jack, or a class-2 USB DAC. Full-speed class-1 USB speakers loop.
-- **Sleep:** S4 hibernate works; for stable video after wake use display-sleep only.
+- **Sleep:** S4 hibernate works and wakes at unchanged performance. Keep `displaysleep 0` so the display is never power-cycled — that is what triggers the capture-surface crash, not hibernation.
 - **BIOS:** set UMA Frame Buffer to **8G** (required for the GPU VRAM pool).
 
 ## Install from scratch
@@ -68,7 +68,8 @@ Library/Extensions/   PhxAccel.kext (prebuilt, hibernate-resume + dbuf + VRAM/ba
 PhxGPU/               (not bundled — download from nullarc v0.4.0 release; see docs/INSTALL.md)
 scripts/              GPU bring-up, wake, display, clock, kinst, phxctl, firmware, phxmode, dump-vbios
 LaunchDaemons/        local.phxboot / phxdisplay / phxwake / gpuclk / vtdecguard
-docs/                 INSTALL.md, NOTES.md, WIFI.md, SLEEP.md (findings + limitations)
+docs/                 INSTALL.md, NOTES.md, WIFI.md, SLEEP.md (findings + limitations),
+                      RADV-FIX.md (the Mesa/RADV crash fix, with patch)
 ```
 
 ## Credits
