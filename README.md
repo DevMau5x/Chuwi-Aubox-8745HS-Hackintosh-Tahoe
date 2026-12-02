@@ -26,7 +26,7 @@ audio and S4 hibernate/wake.
 - **WiFi** — stock RTL8852BE via `AirportRTW` is **unreliable** (scan/assoc fails on Tahoe). **Swap to Intel AX210/AX200** — see [docs/WIFI.md](docs/WIFI.md). Ethernet (RTL8125) works.
 - **Audio** — built-in Conexant via `AppleALC alcid=21` + `SimpleHDA`; analog jack clean.
 - **Ethernet** — RTL8125 via `RTL812xLucy`.
-- **CPU** — proper P-state/idle (`AMDRyzenCPUPowerManagement` + `ryzenidle=1`), name shown as 8745HS (RestrictEvents).
+- **CPU** — name shown as 8745HS (RestrictEvents). AMD PM kext (`AMDRyzenCPUPowerManagement`+`ryzenidle=1`) was tested and **removed** (no benefit, caused issues); dummy PM is stable.
 - **S4 hibernate + wake** — desktop restores in ~4 s (`WujieSleepPolicy` + hibernate-resume kexts + `phxwake`).
 - USB, NVMe, sleep of the display.
 

@@ -43,8 +43,8 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
   A powered USB-2 hub (transaction translator) is an untested possible workaround.
 
 ## CPU / power
-- `AMDRyzenCPUPowerManagement` + `ryzenidle=1` kept (proper P-state/idle). **Do NOT add
-  `SMCAMDProcessor`** — it page-faults in `start()` on this board (kernel panic).
+- `AMDRyzenCPUPowerManagement` + `ryzenidle=1` tested then **REMOVED** (no USB-audio benefit, caused
+  issues; dummy PM is stable). **Do NOT add `SMCAMDProcessor`** — page-faults in `start()` (kernel panic).
 - Benchmark (idle, 400M-iter sqrt loop): baseline single ~2.77 s / 16-thread ~2.87 s; with PM kext
   single ~2.95 s / 16-thread ~2.81 s → within run variance, no regression. (A run during YouTube
   playback showed ~13% slower — that was video load, not the kext.)
