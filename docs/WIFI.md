@@ -71,6 +71,34 @@ never reported. Since the 3168 is the right *type* of card, work through the phy
 4. **Antenna/USB side** — BT on these cards rides the M.2 USB pins; a card can enumerate PCIe with BT
    still missing, so judge WiFi and BT separately.
 
+### 2026-12-03 — reseated and cold-booted: still absent, and no software cause
+
+After reseating the 3168 and a full power cycle (verified: fresh boot), the card is **still not on the
+bus**. Software causes were checked and ruled out:
+
+- **The slot is the right one.** `EFI/OC/config.plist` has a DeviceProperties entry for
+  `PciRoot(0x0)/Pci(0x2,0x2)/Pci(0x0,0x0)` — that is `GPP6@2,2`, confirming GPP6 is the WLAN slot.
+- **Nothing hides it.** That entry injects only `built-in = 01`, which is applied *after* enumeration
+  and cannot prevent a device appearing. No ACPI patch disables the slot (the patch set is EC, PLUG,
+  USB, ALIB/XLIB, XOSI, `XS3`→`_S3`, and MMIO fixes).
+- **The bridge itself is fine.** `GPP6` is present with `IOPCIResourced = Yes`, exactly like GPP5/7/8
+  which enumerate their devices normally. It simply has no child.
+- **No WiFi kext is attached at all** (`kextstat` shows neither AirportRTW nor itlwm) — consistent with
+  there being no device to match, not with a driver problem.
+
+So the PCIe link is not training. Remaining causes are hardware/firmware:
+
+1. **Decisive test — refit the stock RTL8852BE.** The README records it as *detected but unable to
+   join*, i.e. it used to enumerate. If it appears again, the slot and BIOS are fine and the 3168 (or
+   its seating) is at fault. If it does **not** appear either, the slot/BIOS is the problem.
+2. **Seating again** — the M.2 screw must be fitted; a card resting at an angle contacts power but not
+   the differential pairs.
+3. **BIOS WLAN / radio-disable** — an asserted `W_DISABLE#` (rfkill) or a disabled WLAN slot can leave
+   the card powered but silent on PCIe.
+4. **Try the card in another machine** to rule out a dead card.
+
+Do not add kexts while the slot is empty; it changes nothing and obscures the diagnosis.
+
 ### Kexts once the 3168 enumerates
 
 Same driver family as AX210/AX200 — itlwm covers both the AC (iwm) and AX (iwx) halves:
