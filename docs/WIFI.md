@@ -264,3 +264,66 @@ need entirely different drivers (and Broadcom needs OCLP on Tahoe, which this bu
 | Intel AX211/AX201/AX411 | **no** | CNVio2, needs Intel PCH |
 | Broadcom BCM943xx | only w/ OCLP | avoid on Tahoe |
 | USB dongle | yes (driver) | fallback, no BT |
+---
+
+## Why "a card close to the RTL8852BE but fully compatible" does not exist on Tahoe
+
+Researched 2026-12-03 after the 3168 turned out to be a good card that this slot will not enumerate.
+The intuition — stay electrically close to the Realtek that *does* enumerate — is right about
+**enumeration**, but the compatibility blocker is not the card at all.
+
+### The real blocker is Apple's scan filter, not the Realtek driver
+
+From the `achcyano/AirportRTW89` README (an actively developed rtw89-based driver, distinct from the
+`com.senmiko.AirportRTW 2.3.3` installed here):
+
+> Under macOS Sonoma and Sequoia, `IO80211FamilyLegacy` contains Apple-proprietary scan filters that
+> prevent non-Apple wireless hardware from passing scanned BSS nodes to CoreWLAN.
+
+**That is precisely the symptom measured on this machine**: radio powers on, full PHY/channel list
+advertised, scan returns zero networks, never associates. It is not a Realtek bug and not specific to
+the 8852BE — it hits any non-Apple card driven through the private `IO80211Family`.
+
+That driver lists these as supported, including the stock card:
+
+| Chipset | PCI ID | Status in that project |
+|---|---|---|
+| RTL8922AE (Wi-Fi 7) | `10ec:8922` | Supported & verified, 200+ Mbps (measured on **Sequoia**) |
+| RTL8852CE | `10ec:c852` | Supported |
+| **RTL8852BE (stock)** | `10ec:b852` | **Supported** |
+| RTL8852AE / 8852BTE / 8851BE | `10ec:8852` / `b85b` / `b851` | Supported |
+
+So buying a "better Realtek" does not escape anything: on **Tahoe** that project requires
+`IOSkywalkFamily.kext` + `IO80211FamilyLegacy.kext` restored via **OCLP**, plus a scan/node bypass
+patch, `AMFIPass`, `amfi_get_out_of_my_way=0x1` (or `amfi=0x80`) with `ipc_control_port_options=0`,
+`SecureBootModel=Disabled`, and an OCLP **Post-Install Root Patch**. That breaks SIP / the sealed
+volume — the thing this build deliberately avoids.
+
+### The way out is to change the driver *class*, not the card
+
+Per the OpenIntelWireless FAQ:
+
+> `itlwm.kext` uses Apple's public `IOEthernetController` instead of the private `IO80211Family`.
+
+`itlwm` (**not** `AirportItlwm`) presents the card as an Ethernet NIC, so Apple's wireless scan filters
+never apply and **no OCLP root patch is needed**. It is managed by **HeliPort**, not the native WiFi
+menu. Documented trade-offs:
+
+- no Location Services / Find My (the card reports as Ethernet);
+- **no WPA2/3-Enterprise / 802.1X**;
+- hidden networks only on iwm/iwn devices — an AC 3168 is iwm (OK), an AX210 is iwx (not OK);
+- no Continuity (Handoff, Universal Clipboard) — those need `AirportItlwm`.
+
+`itlwm` is **Intel-only**, so this path needs an Intel card that enumerates — which is the open
+BIOS/`CLKREQ#` question above, not a driver question.
+
+### Resulting options, cheapest first
+
+1. **Intel card + `itlwm` + HeliPort** — no OCLP, SIP intact, no purchase if the 3168 can be made to
+   enumerate (try BIOS ASPM / Gen1). Loses the native menu, Continuity and enterprise WiFi.
+2. **Stock RTL8852BE + `AirportRTW89` + OCLP legacy stack** — **no purchase at all**, and gets the
+   native menu, but requires root patching. Untested here, and risky for the hand-merged GPU stack.
+3. **Ethernet** — both RTL8125 ports already work.
+
+Correction to earlier wording in this file and the README: "no setting fixes it" was too strong for the
+stock card. No *kext or EFI* setting fixes it, but an OCLP-based path does exist.
