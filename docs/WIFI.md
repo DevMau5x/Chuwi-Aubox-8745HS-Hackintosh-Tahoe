@@ -71,10 +71,11 @@ never reported. Since the 3168 is the right *type* of card, work through the phy
 4. **Antenna/USB side** — BT on these cards rides the M.2 USB pins; a card can enumerate PCIe with BT
    still missing, so judge WiFi and BT separately.
 
-### 2026-12-03 — reseated and cold-booted: still absent, and no software cause
+### 2026-12-03 — reseated and cold-booted: still absent (software causes only *partly* checked)
 
 After reseating the 3168 and a full power cycle (verified: fresh boot), the card is **still not on the
-bus**. Software causes were checked and ruled out:
+bus**. These were checked and ruled out — note this list missed **kernel patches**, which is where the
+cause actually was (see the next section):
 
 - **The slot is the right one.** `EFI/OC/config.plist` has a DeviceProperties entry for
   `PciRoot(0x0)/Pci(0x2,0x2)/Pci(0x0,0x0)` — that is `GPP6@2,2`, confirming GPP6 is the WLAN slot.
@@ -99,7 +100,7 @@ So the PCIe link is not training. Remaining causes are hardware/firmware:
 
 Do not add kexts while the slot is empty; it changes nothing and obscures the diagnosis.
 
-### 2026-12-03 (later) — decisive slot test: **the slot is fine, the 3168 card is at fault**
+### 2026-12-03 (later) — slot test: the slot enumerates the Realtek card immediately
 
 The stock RTL8852BE was refitted into the same slot and cold-booted. It **enumerated immediately**:
 
@@ -112,9 +113,56 @@ A new `en2` interface appeared and `kextstat` shows AirportRTW attached. So **th
 routing, the BIOS and the EFI are all working** — the earlier "empty GPP6" was the 3168 failing to
 train a link, not a slot or configuration fault.
 
-**Conclusion: the 3168NGW card itself is at fault** (dead, damaged, or not making contact even when
-refitted). Next steps are to try that card in another machine, or replace it — an **AX210** is the
-better buy anyway (Wi-Fi 6E, 2x2) and is the recommended card above.
+**First conclusion — "the card is dead" — was WRONG and is corrected below.** The 3168 was reported to
+work in another hackintosh, so the card is known-good. What the slot test actually proves is narrower:
+the slot works *with the Realtek card*, which does not mean it will enumerate every card.
+
+### 2026-12-03 (root cause) — the AM5 PCI-enumeration kernel patch was disabled
+
+The difference is **timing, not hardware**. `EFI/OC/config.plist` carried this kernel patch **disabled**:
+
+```
+CaseySJ | IOPCIIsHotplugPort | Fix PCI bus enumeration on AM5 | 13.0+
+  Identifier  com.apple.iokit.IOPCIFamily
+  Base        __ZN17IOPCIConfigurator18IOPCIIsHotplugPortEP16IOPCIConfigEntry
+  MinKernel   22.0.0     MaxKernel 25.99.99   (covers Tahoe 25.x)
+  Find        84 00 75 4b   Mask ff 00 ff ff
+  Replace     00 00 eb 00   ReplaceMask 00 00 ff 00
+  Enabled     false      <-- the problem
+```
+
+The replace turns byte `0x75` (**JNE**, conditional) into `0xEB` (**JMP**, unconditional), so
+`IOPCIIsHotplugPort` stops treating the port as hotplug. Without it, IOPCIFamily does not scan behind
+some AMD GPP ports at boot, and **a card that trains its PCIe link slightly late is never enumerated**.
+
+That explains every observation:
+
+- The Realtek trains in time → appears, AirportRTW attaches.
+- The Intel 3168 trains later → the bus was already scanned → `GPP6` looks empty.
+- The same 3168 works in another machine → that machine's config has the patch enabled.
+- No kext, seating attempt or BIOS change could fix it, because the card was fine all along.
+
+Its companion patches — `CaseySJ | probeBusGated | Disable 10 bit tags`, including the `26.0+` variant —
+were **already enabled** here, so this was an incomplete set rather than a deliberate choice. (The other
+disabled patches are alternative `_mtrr_update_action` PAT variants, where only one of each pair should
+be on; those are correctly off.)
+
+**Fix:** enable it. The repo's `config.plist` now has it on. To apply to a live ESP:
+
+```bash
+sudo bash scripts/enable-am5-pci-enumeration.sh
+```
+
+That backs up the config, verifies the patch is the right one and currently off, flips only that
+`<false/>`, re-parses to validate, and prints the rollback. Then reboot **with the Intel card fitted**
+and check:
+
+```bash
+ioreg -r -c IOPCIDevice -l | grep -oE '"IOName" = "pci8086,[0-9a-f]+"'
+```
+
+This patch changes PCI enumeration for *every* device, so it is boot-affecting: keep the backup, and
+if the machine will not boot use OpenCore picker → Reset NVRAM or a backup EFI USB.
 
 ### First-hand confirmation of the stock card's Tahoe failure
 
