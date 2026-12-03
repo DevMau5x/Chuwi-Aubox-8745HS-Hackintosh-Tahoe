@@ -117,7 +117,7 @@ train a link, not a slot or configuration fault.
 work in another hackintosh, so the card is known-good. What the slot test actually proves is narrower:
 the slot works *with the Realtek card*, which does not mean it will enumerate every card.
 
-### 2026-12-03 (root cause) — the AM5 PCI-enumeration kernel patch was disabled
+### 2026-12-03 (hypothesis — later REFUTED, see below) — the AM5 PCI-enumeration patch was disabled
 
 The difference is **timing, not hardware**. `EFI/OC/config.plist` carried this kernel patch **disabled**:
 
@@ -135,19 +135,18 @@ The replace turns byte `0x75` (**JNE**, conditional) into `0xEB` (**JMP**, uncon
 `IOPCIIsHotplugPort` stops treating the port as hotplug. Without it, IOPCIFamily does not scan behind
 some AMD GPP ports at boot, and **a card that trains its PCIe link slightly late is never enumerated**.
 
-That explains every observation:
-
-- The Realtek trains in time → appears, AirportRTW attaches.
-- The Intel 3168 trains later → the bus was already scanned → `GPP6` looks empty.
-- The same 3168 works in another machine → that machine's config has the patch enabled.
-- No kext, seating attempt or BIOS change could fix it, because the card was fine all along.
+This *seemed* to explain every observation — Realtek trains in time and appears, Intel trains later and
+is missed, the same card works elsewhere, and no seating or kext change helps. **It did not hold up:**
+enabling the patch changed nothing (next section). It was a real gap in the config and worth fixing on
+its own merits, but it is not why this card is invisible.
 
 Its companion patches — `CaseySJ | probeBusGated | Disable 10 bit tags`, including the `26.0+` variant —
 were **already enabled** here, so this was an incomplete set rather than a deliberate choice. (The other
 disabled patches are alternative `_mtrr_update_action` PAT variants, where only one of each pair should
 be on; those are correctly off.)
 
-**Fix:** enable it. The repo's `config.plist` now has it on. To apply to a live ESP:
+**Applied:** the repo's `config.plist` now has it on, and it is worth keeping (it applied cleanly with
+no regression). To apply to a live ESP:
 
 ```bash
 sudo bash scripts/enable-am5-pci-enumeration.sh
@@ -163,6 +162,47 @@ ioreg -r -c IOPCIDevice -l | grep -oE '"IOName" = "pci8086,[0-9a-f]+"'
 
 This patch changes PCI enumeration for *every* device, so it is boot-affecting: keep the backup, and
 if the machine will not boot use OpenCore picker → Reset NVRAM or a backup EFI USB.
+
+### 2026-12-03 (result) — the patch applied cleanly and the card is **still absent**: timing refuted
+
+Enabling the patch did **not** make the 3168 appear. Crucially, this is a real negative result and not
+a patch that silently failed — the OpenCore boot log proves it applied:
+
+```
+OCAK: 64-bit CaseySJ | IOPCIIsHotplugPort | Fix PCI bus enumeration on AM5 | 13.0+ replace count - 1
+OC: Prelinked patcher result 19 for com.apple.iokit.IOPCIFamily (...) - Success
+```
+
+`probeBusGated 12.0-15.x` was correctly skipped on kernel 250600 and the `26.0+` variant succeeded, so
+the whole CaseySJ set is active. No patch failures anywhere in the log. Read it with:
+
+```bash
+sudo bash scripts/oc-patch-log.sh
+```
+
+**Log filenames are UTC**, while macOS here is CET — `opencore-2026-12-03-190130.txt` is the 20:01:30
+local boot. Do not mistake the newest log for a pre-change one.
+
+After that boot the card was still absent from the **entire** PCI tree (not just GPP6), and no
+`pci8086,*` device existed. The patch caused no regression: GPU, NVMe, both RTL8125 ethernets and the
+4K display all enumerated normally. It is left enabled — it applied cleanly and is the standard AM5
+fix — but it is **not** the reason this card is invisible.
+
+**So the remaining difference is board-level, not software.** The most likely candidate is the PCIe
+**reference clock / `CLKREQ#`** or **ASPM**: Intel WiFi cards gate their refclk on `CLKREQ#` and are
+notably fussy about it, while Realtek tolerates a slot that does not wire it correctly. That fits every
+observation — same slot, Realtek trains, Intel does not, Intel works in a different machine.
+
+Next things worth trying, in order of cost:
+
+1. **BIOS: disable ASPM** (and any "Native ASPM" / PCIe power-management option). This often disables
+   CLKREQ gating too, and is reversible.
+2. **BIOS: force the WLAN port to Gen1** if the option exists — slower link training is more tolerant.
+3. **A different card** — but be honest about the risk: if this is a slot clock/CLKREQ issue, an
+   **AX210 may fail to enumerate too**. It is not a guaranteed fix, and buying one on the assumption
+   that the 3168 was faulty would be repeating the mistake above.
+4. **Known-good fallbacks**: the two RTL8125 ethernets work, and a USB WiFi dongle with a macOS driver
+   works (no BT).
 
 ### First-hand confirmation of the stock card's Tahoe failure
 
@@ -220,7 +260,7 @@ need entirely different drivers (and Broadcom needs OCLP on Tahoe, which this bu
 |---|---|---|
 | RTL8852BE (stock) | **no** | AirportRTW loads but scan/assoc fails; replace it |
 | **Intel AX210 / AX200** | **yes** | AirportItlwm + Intel BT kexts; recommended |
-| Intel AC 3168 (`3168NGW`) | yes | discrete PCIe, itlwm iwm-supported; Wi-Fi 5 1x1 ~433 Mbps, BT 4.2 |
+| Intel AC 3168 (`3168NGW`) | driver yes, **this board no** | itlwm-supported and works elsewhere, but never enumerated in this slot |
 | Intel AX211/AX201/AX411 | **no** | CNVio2, needs Intel PCH |
 | Broadcom BCM943xx | only w/ OCLP | avoid on Tahoe |
 | USB dongle | yes (driver) | fallback, no BT |
