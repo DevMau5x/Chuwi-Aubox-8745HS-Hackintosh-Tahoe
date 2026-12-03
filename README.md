@@ -43,7 +43,7 @@ audio and S4 hibernate/wake.
 ## Advice / recommended choices
 
 - **Display:** connect via the **full-size DisplayPort**, not HDMI, for 4K@60.
-- **WiFi:** the stock RTL8852BE **does not work on Tahoe** — the kext loads but scanning/joining fails, and no setting fixes it. **Swap the M.2 2230 A/E card to an Intel AX210 (or AX200)** with AirportItlwm + Intel BT kexts — *not* AX211/AX201/AX411 (CNVio2, dead in an AMD slot). Identify any replacement by its **PCI ID**, not its marketing name. Full guide: [docs/WIFI.md](docs/WIFI.md).
+- **WiFi:** the stock RTL8852BE **does not work on Tahoe** — the kext loads but scanning/joining fails, and no setting fixes it. **Swap the M.2 2230 A/E card to an Intel AX210 (or AX200)** with AirportItlwm + Intel BT kexts — *not* AX211/AX201/AX411 (CNVio2, dead in an AMD slot). An **Intel AC 3168 (`3168NGW`)** also works (discrete PCIe, itlwm-supported) at Wi-Fi 5 1x1 speeds. Identify any card by its **label and PCI ID**, not its marketing name, and confirm it actually enumerates before blaming the kext. Full guide: [docs/WIFI.md](docs/WIFI.md).
 - **Audio:** use the analog jack, or a class-2 USB DAC. Full-speed class-1 USB speakers loop.
 - **Sleep:** S4 hibernate works and wakes at unchanged performance. Keep `displaysleep 0` so the display is never power-cycled — that is what triggers the capture-surface crash, not hibernation.
 - **BIOS:** set UMA Frame Buffer to **8G** (required for the GPU VRAM pool).

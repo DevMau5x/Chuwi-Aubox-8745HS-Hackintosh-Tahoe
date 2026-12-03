@@ -39,32 +39,57 @@ Only plain **AX210 / AX200** (PCIe) are safe.
 
 ## Swap attempt log
 
-### 2026-12-02 — replacement card fitted, **not enumerating on the PCIe bus**
+### 2026-12-02 — replacement fitted: **Intel AC 3168 (`3168NGW`)** — supported chip, but not enumerating
 
-After replacing the stock card, no WiFi interface appeared. Measured, not assumed:
+The replacement card's label reads **3168NGW**, i.e. the **Intel Dual Band Wireless-AC 3168**, M.2 2230.
+
+Good news — it is a valid choice for this slot:
+
+- **Discrete PCIe + USB**, *not* CNVio/CNVio2, so it is electrically compatible with an AMD M.2 slot.
+  (The CNVio generation starts at 9560/AX201; 3168 predates it.)
+- **Supported by itlwm**: its iwm HAL carries 3168-specific handling — `IWM_NVM_SDP` is documented in
+  `itlwm/hal_iwm/if_iwmreg.h` as the "NVM format used by 3168 series".
+- Expect **Wi-Fi 5, 1x1, ~433 Mbps** and BT 4.2. That is a step down from an AX210 (Wi-Fi 6E, 2x2),
+  but it works and is far better than the stock Realtek.
+
+Bad news — **the card is not reaching the PCIe bus**, so no kext can bind to it yet. Measured:
 
 - `ifconfig -l` → only `en0` and `en1`, both RTL8125 Ethernet. No wireless interface.
 - `system_profiler SPAirPortDataType` → software versions only, **no card listed**.
-- No PCI device with a wireless class code (`0x028000`) anywhere in the tree.
+- No `pci8086,*` device anywhere in the tree, and no wireless class code (`0x028000`).
 - **`GPP6@2,2` — the bridge over the M.2 WiFi slot — has no child device at all.** The other GPP
   bridges enumerate their devices normally (RTL8125 ×2, NVMe).
 
 **A card that does not enumerate cannot be fixed by a kext.** No driver binds to a device the bus
-never reported. Work through this order before touching kexts:
+never reported. Since the 3168 is the right *type* of card, work through the physical/firmware order:
 
-1. **Seating** — M.2 2230 A/E-key cards need to be fully home and screwed down; a partially seated
-   card often powers up but never links.
-2. **Keying / bus type** — a CNVio2 card in an AMD slot will never enumerate (see the do-not-buy list
-   above). This is the most common cause of a silent slot.
-3. **BIOS** — check the M.2/WLAN slot is enabled and not set to a CNVio-only mode.
-4. **Confirm the slot itself** — refit the stock RTL8852BE briefly: if it enumerates, the slot is fine
-   and the new card is the problem.
+1. **Seating** — M.2 2230 A/E-key cards must be fully home and screwed down. A partially seated card
+   often powers up but never links. This is the first thing to rule out.
+2. **BIOS** — check the M.2/WLAN slot is enabled.
+3. **Confirm the slot itself** — refit the stock RTL8852BE briefly: if it enumerates, the slot is fine
+   and the new card or its seating is the problem.
+4. **Antenna/USB side** — BT on these cards rides the M.2 USB pins; a card can enumerate PCIe with BT
+   still missing, so judge WiFi and BT separately.
+
+### Kexts once the 3168 enumerates
+
+Same driver family as AX210/AX200 — itlwm covers both the AC (iwm) and AX (iwx) halves:
+
+- WiFi: **AirportItlwm**. Note the upstream project ships plists only up to **Sonoma**
+  (`AirportItlwm-Sonoma-Info.plist`); there is no official Tahoe build, so use the Tahoe fork
+  (laobamac/itlwm) as for the AX cards.
+- BT: **IntelBluetoothFirmware** + **IntelBTPatcher** + **BlueToolFixup**.
+- Remove `AirportRTW.kext` (file + `Kernel/Add` entry) once the Realtek card is gone.
+
+`AirportItlwm` matches on vendor only (`IOPCIPrimaryMatch = 0x00008086&0x0000ffff`) and then checks
+the device ID internally, so a wrong-card kext will simply never attach — it will not tell you the
+card is absent. Use the PCI enumeration check below to distinguish "absent" from "unsupported".
 
 ### Identify the card by PCI ID, never by its marketing name
 
-Marketing names are unreliable — a name like "AX706" does not map to a known Intel/Realtek/Broadcom/
-MediaTek chipset, and several vendors reuse "AX###" branding across different silicon. Once the card
-enumerates, get its actual ID:
+Marketing names are unreliable. This card was first reported as "AX706", which maps to no known
+Intel/Realtek/Broadcom/MediaTek chipset; the **label** read `3168NGW`, identifying it exactly as an
+Intel AC 3168. Read the label, then confirm against the bus. Once the card enumerates, get its ID:
 
 ```bash
 ioreg -r -c IOPCIDevice -l | grep -E '^\s*\+-o |"IOName" = ' | sed 's/^ *//'
@@ -86,6 +111,7 @@ need entirely different drivers (and Broadcom needs OCLP on Tahoe, which this bu
 |---|---|---|
 | RTL8852BE (stock) | **no** | AirportRTW loads but scan/assoc fails; replace it |
 | **Intel AX210 / AX200** | **yes** | AirportItlwm + Intel BT kexts; recommended |
+| Intel AC 3168 (`3168NGW`) | yes | discrete PCIe, itlwm iwm-supported; Wi-Fi 5 1x1 ~433 Mbps, BT 4.2 |
 | Intel AX211/AX201/AX411 | **no** | CNVio2, needs Intel PCH |
 | Broadcom BCM943xx | only w/ OCLP | avoid on Tahoe |
 | USB dongle | yes (driver) | fallback, no BT |
