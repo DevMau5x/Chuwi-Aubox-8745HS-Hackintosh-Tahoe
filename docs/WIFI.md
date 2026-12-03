@@ -99,6 +99,39 @@ So the PCIe link is not training. Remaining causes are hardware/firmware:
 
 Do not add kexts while the slot is empty; it changes nothing and obscures the diagnosis.
 
+### 2026-12-03 (later) — decisive slot test: **the slot is fine, the 3168 card is at fault**
+
+The stock RTL8852BE was refitted into the same slot and cold-booted. It **enumerated immediately**:
+
+```
+GPP6@2,2 → IOPP → WLAN@0  ("pci10ec,b852")
+                  └─ IOPCIEDeviceWrapper → AirportRTW (com.senmiko.AirportRTW 2.3.3)
+```
+
+A new `en2` interface appeared and `kextstat` shows AirportRTW attached. So **the M.2 slot, its PCIe
+routing, the BIOS and the EFI are all working** — the earlier "empty GPP6" was the 3168 failing to
+train a link, not a slot or configuration fault.
+
+**Conclusion: the 3168NGW card itself is at fault** (dead, damaged, or not making contact even when
+refitted). Next steps are to try that card in another machine, or replace it — an **AX210** is the
+better buy anyway (Wi-Fi 6E, 2x2) and is the recommended card above.
+
+### First-hand confirmation of the stock card's Tahoe failure
+
+With the RTL8852BE refitted, the failure was reproduced directly rather than inherited from reports:
+
+| Step | Result |
+|---|---|
+| card detected | `Card Type: Wi-Fi (0x10EC, 0xB852)`, `Firmware Version: AirportRTW2.3.3` |
+| PHY / channels | 802.11 a/b/g/n/ac, full 2.4 + 5 GHz channel list advertised |
+| `networksetup -setairportpower en2 on` | succeeds — `Wi-Fi Power (en2): On` |
+| scan for networks | **zero networks returned** |
+| association | `Status: Not Associated`, "You are not associated with an AirPort network" |
+
+So the kext loads, the radio powers up, and the capability list looks healthy — but **no scan results
+ever arrive**, which is exactly the upstream symptom. This is why "the card is detected" must not be
+read as "the card works".
+
 ### Kexts once the 3168 enumerates
 
 Same driver family as AX210/AX200 — itlwm covers both the AC (iwm) and AX (iwx) halves:
