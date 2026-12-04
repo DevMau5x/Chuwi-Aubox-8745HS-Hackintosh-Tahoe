@@ -1,5 +1,9 @@
 # Chuwi AuBox Hackintosh
 
+This EFI required a lot of dedication and time on my end. The result is a Mac Mini like hackintosh with everything needed, totally day to day usable and with hardware that you can service and data that you can recover if anything happens. A lot of tokens were burnt to provide you this EFI as is, if you think this helps you save a lot of time please consider buying me a coffee here : [https://ko-fi.com/devmau5](https://ko-fi.com/devmau5)
+
+[<img src="https://storage.ko-fi.com/cdn/kofi3.png?v=3" alt="Buy me a coffee on Ko-fi" height="36">](https://ko-fi.com/devmau5)
+
 OpenCore configuration for the **Chuwi AuBox Ryzen 7 8745HS** with Radeon 780M graphics, tested on **macOS Tahoe 26.7.3**. The nullarc graphics driver is alpha.
 
 ## Setup
