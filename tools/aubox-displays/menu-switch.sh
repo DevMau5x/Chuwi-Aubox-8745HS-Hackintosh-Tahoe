@@ -31,8 +31,24 @@ fi
 start_mode() {
     local target=$1 log child current
     log=$(mktemp /private/tmp/aubox-switch.XXXXXX)
-    AUBOX_MENU_STAY=1 nohup /bin/bash "$script" "$target" </dev/null >"$log" 2>&1 &
-    child=$!
+    child=$(/usr/bin/python3 - "$script" "$target" "$log" <<'LAUNCH'
+import os
+import subprocess
+import sys
+
+script, target, logfile = sys.argv[1:]
+with open(logfile, "ab") as output:
+    worker = subprocess.Popen(
+        ["/bin/bash", script, target],
+        env={**os.environ, "AUBOX_MENU_STAY": "1"},
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+print(worker.pid)
+LAUNCH
+    ) || { echo "Could not start the USB-C worker."; return 1; }
     for ((i=0;i<100;i++)); do
         current=$("$stage/fb1cfg" show 2>/dev/null || true)
         if [[ $current == "online 1 "*"  ${target}.000 Hz "* ]] &&
@@ -43,7 +59,10 @@ start_mode() {
         sleep 0.2
     done
     kill -TERM "$child" 2>/dev/null || true
-    wait "$child" 2>/dev/null || true
+    for ((i=0;i<60;i++)); do
+        kill -0 "$child" 2>/dev/null || break
+        sleep 0.1
+    done
     tail -10 "$log"
     return 1
 }
