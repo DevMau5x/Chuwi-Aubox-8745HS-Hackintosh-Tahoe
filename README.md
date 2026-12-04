@@ -30,6 +30,28 @@ Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer 
 | Hardware video decoding | VCN unavailable |
 | Display power cycling | Repeated off/on cycles can crash WindowServer. See the sleep notes for the workaround |
 
+## Experimental USB-C refresh control
+
+AuBox Displays is a menu-bar app for the tested AuBox and ARZOPA setup. It switches
+the ARZOPA between 1080p60 and 1080p144 while the primary DisplayPort display stays
+at its firmware-selected mode. Both refresh rates worked in an extended desktop
+during the driver trials. The menu-bar app was verified to launch. Switching
+from the app still needs a live test.
+
+The app requires the experimental second framebuffer to be enabled for the current
+boot and a working AuBox USB-C runtime. It requests administrator authentication
+to switch modes. The runtime must already have the board-specific `dmubboot`
+and `fb1cfg` tools, timing plans, firmware, and the validated ARZOPA EDID. The
+desktop helper also refers to local paths for the plan sources and VBIOS. This
+repository includes the app and switch helpers. Hardware support for other USB-C
+ports, machines, or monitors needs separate validation.
+
+With the experimental runtime already set up, copy `menu-switch.sh` and
+`desktop-usbc.sh` from [the app source](tools/aubox-displays) into that runtime
+directory and run `tools/aubox-displays/build.sh /path/to/runtime`. Open the app
+from `~/Applications`. See [display test notes](docs/NOTES.md#display-dp-vs-hdmi-vs-usb-c)
+for the verified configurations.
+
 ## Documentation
 
 - [Installation](docs/INSTALL.md)

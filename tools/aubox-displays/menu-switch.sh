@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[[ $EUID -eq 0 && $# -eq 1 && ( $1 == 60 || $1 == 144 ) ]] || exit 2
+rate=$1
+stage=$(cd "$(dirname "$0")" && pwd)
+script="$stage/desktop-usbc.sh"
+lock=/private/var/run/aubox-usbc-menu.lock
+mkdir "$lock" || { echo "A display switch is already in progress."; exit 1; }
+trap 'rmdir "$lock"' EXIT
+state=$("$stage/fb1cfg" show) || { echo "The experimental USB-C framebuffer is unavailable on this boot."; exit 1; }
+previous=
+case "$state" in
+    "online 1 "*"  60.000 Hz "*) previous=60 ;;
+    "online 1 "*"  144.000 Hz "*) previous=144 ;;
+    "online 0 "*) ;;
+    *) echo "Unexpected USB-C framebuffer state."; exit 1 ;;
+esac
+[[ $previous != "$rate" ]] || exit 0
+if [[ $previous ]]; then
+    pid=$(ps -axo pid=,uid=,command= | awk -v cmd="/bin/bash $script $previous" '
+        $2 == 0 { pid=$1; sub(/^ *[0-9]+ +[0-9]+ +/, ""); if ($0 == cmd) print pid }')
+    [[ $pid =~ ^[0-9]+$ ]] || { echo "Could not identify the active USB-C session."; exit 1; }
+    kill -TERM "$pid"
+    for ((i=0;i<60;i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then echo "The previous mode did not shut down."; exit 1; fi
+fi
+start_mode() {
+    local target=$1 log child current
+    log=$(mktemp /private/tmp/aubox-switch.XXXXXX)
+    AUBOX_MENU_STAY=1 nohup /bin/bash "$script" "$target" </dev/null >"$log" 2>&1 &
+    child=$!
+    for ((i=0;i<100;i++)); do
+        current=$("$stage/fb1cfg" show 2>/dev/null || true)
+        if [[ $current == "online 1 "*"  ${target}.000 Hz "* ]] &&
+           grep -q '^ARZOPA desktop requested' "$log"; then
+            return 0
+        fi
+        kill -0 "$child" 2>/dev/null || break
+        sleep 0.2
+    done
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    tail -10 "$log"
+    return 1
+}
+start_mode "$rate" && exit 0
+if [[ $previous ]] && start_mode "$previous"; then
+    echo "The switch failed. Restored ${previous} Hz."
+else
+    echo "The switch failed. The AOC remains the primary display."
+fi
+exit 1
