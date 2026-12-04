@@ -25,14 +25,51 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
 - BIOS UMA must be 8G or the 2 GB contiguous pool fails and drops to 512 MB.
 
 ## Display: DP vs HDMI vs USB-C
-- **Full-size DisplayPort** is wired direct to the APU: firmware GOP lights **3840x2160@60**, PhxAMDFB
-  adopts it, macOS offers HiDPI. This is the reliable 4K path.
+- **Full-size DisplayPort** is wired directly to the APU. PhxAMDFB adopts the 3840×2160 mode
+  selected by the firmware and exposes one hardware mode. macOS offers HiDPI at that timing.
+  macOS reports 65 Hz from a short boot-time frame-counter sample (13 frames in 200.845 ms).
+  A 60 Hz signal can also produce 13 counts in that interval, depending on the sample phase.
+  A longer hardware-counter sample counted 182 frames over approximately three seconds, consistent
+  with a roughly 60 Hz signal. No higher-refresh 4K mode was available to select.
 - **HDMI**: firmware GOP runs it at HDMI 1.4 rates (~300 MHz, width ≤1920). Forcing 3840x2160 or
   2560x1440 in OpenCore falls back to 800x600. A runtime HDMI 2.0 (SCDC) modeset was attempted
   (`scripts/phxmode`): DAL DMUB + VBIOS (from ACPI VFCT) load fine and SCDC is accepted, but the HDMI
   sink is on a **different DDC line** than the reference desktop, so EDID/SCDC reads/writes don't land
   and the modeset blacks out. Not resolved; use DP.
-- **USB-C**: behind the USB4 router (NHI `1022:1669`), no macOS driver → no video.
+- **USB-C video**: macOS still exposed one framebuffer and one display after connecting a second
+  monitor to USB-C while the DisplayPort monitor stayed connected. CHUWI lists two separate
+  video-capable Type-C ports, full-featured USB-C and USB4. The AuBox VBIOS has two DP paths
+  with the USB-C encoder capability flag. Its connector records identify them as DDC IDs
+  `0x92` and `0x93`, with HPD pin IDs 3 and 4. On this unit, unplugging only the tested USB-C
+  monitor deasserted GPU HPD3 (`0x53ec`), while HPD1 (`0x53dc`) remained asserted for the
+  full-size DisplayPort monitor. A probe of AUX3/DDC4 read DP 1.2 capabilities (HBR, up to four lanes)
+  and a checksum-valid EDID identifying the ARZOPA monitor. The base EDID advertises 1920×1080 at
+  60 Hz and 144 Hz. An AuBox-specific DMUB test trained two lanes and four lanes at HBR over
+  the tested cable. The spare display pipe produced visible 1080p test patterns at 60 Hz
+  and 144 Hz while the primary DisplayPort output was active.
+  [CHUWI specifications](https://www.chuwi.com/product/items/chuwi-aubox-8745/specs.html),
+  [AMD ATOM table definitions in Linux](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/include/atomfirmware.h).
+- **USB-C-only boot**: with full-size DisplayPort disconnected at restart, the existing EFI
+  produced a visible macOS desktop over USB-C. OTG0's blanking and totals measured a 1920×1080
+  active image in a 2200×1125 timing at 60 Hz. PhxAMDFB published the firmware console buffer as
+  the sole 2560×1600 desktop mode, and the GPU's scanout pitch was 2560 pixels. With
+  `UEFI/Output/Resolution=1920x1080`, a second USB-C-only boot verified a 1920×1080 desktop
+  and 60 Hz framebuffer timing.
+- **Extended desktop experiment**: the AuBox second-framebuffer port presented an independent
+  ARZOPA desktop over USB-C at 1920×1080 at 60 Hz and 144 Hz, alongside the AOC at 3840×2160
+  at 60 Hz.
+  The experimental framebuffer was armed for one boot. A manual command set the USB-C link
+  and timing after login.
+- [`phx-display-probe.sh`](../scripts/phx-display-probe.sh) reports the macOS and PhxAMDFB modes.
+  Run it in Terminal with `--hardware` to read the GPU's HPD status and sample the OTG0 frame
+  counter for three seconds. Compare with the USB-C display unplugged and plugged in while the
+  DisplayPort monitor stays connected. This uses the installed PhxBringup diagnostic and requires
+  administrator authentication.
+- A nullarc fork demonstrated USB-C DP Alt Mode on a MECHREVO laptop with the same 8745HS.
+  It trains the DisplayPort link and publishes a second framebuffer. Its implementation uses
+  GPU HPD2 (`0x53e4`). Porting it to the tested AuBox port requires adapting the AUX and
+  transmitter routing for the HPD3 path alongside the second framebuffer.
+  [nullarc issue #27](https://github.com/luuumi-dev/nullarc/issues/27).
 
 ## Sleep / wake (S4)
 - Firmware has no usable S3 (`_S3` renamed `XS3`); only S4 hibernate. Recipe: ACPI `XS3_`→`_S3_`,

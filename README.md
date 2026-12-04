@@ -23,7 +23,7 @@ Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer 
 | Feature | Status |
 | --- | --- |
 | HDMI | Firmware-limited to HDMI 1.4 rates. Use DisplayPort for 1440p or 4K |
-| USB-C video | Display output unavailable |
+| USB-C video | Native 1080p60 verified with USB-C as the sole display at boot and OpenCore resolution set to `1920x1080` |
 | USB-C file transfers | External-drive file copies remain untested |
 | Direct USB-C audio | The tested full-speed USB audio device stutters over a direct USB-C to USB-C cable |
 | Wi-Fi WPA3, Bluetooth, and AirDrop | WPA3-only join unverified. Stock Bluetooth is unreliable and AirDrop is unavailable |

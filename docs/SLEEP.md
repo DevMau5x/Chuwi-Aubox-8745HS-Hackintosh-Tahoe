@@ -654,5 +654,5 @@ there is no visible effect. Not claimed as a regression.
 - The known VTDecoderXPCService runaway (§2.6 of the Chinese notes) did **not** occur: 0% CPU, 92 MB.
   The `vtdec-guard` daemon was running.
 
-**Note the display refresh is 65 Hz, not 60** — "UI Looks like 1920x1080 @ 65.00Hz". Do not assume 60
-when judging whether fps is vsync-limited.
+macOS reports 65 Hz from a short boot-time sample. A longer hardware frame-counter measurement
+was consistent with roughly 60 Hz. See [display notes](NOTES.md#display-dp-vs-hdmi-vs-usb-c).

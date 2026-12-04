@@ -57,7 +57,10 @@ Reboot. The GPU bring-up runs at boot; check `/var/log/phxboot.log` ends with `d
 
 ## 5. Display / 4K
 - Use the **full-size DisplayPort**. OpenCore `UEFI/Output/Resolution=Max` lets the GOP light 4K@60.
-- HDMI only gives ≤1920-wide modes (firmware 1.4 limit). USB-C video is unsupported (USB4 router).
+- HDMI only gives ≤1920-wide modes (firmware 1.4 limit). For an ARZOPA connected as the sole
+  display over USB-C, `UEFI/Output/Resolution=1920x1080` gave a native 1080p60 desktop after restart.
+  The ARZOPA did not appear as a second display when connected after booting with DisplayPort.
+  See [display notes](NOTES.md#display-dp-vs-hdmi-vs-usb-c).
 
 ## 6. WiFi / audio / sleep
 - WiFi: AirportRTW is in the EFI; join a network. For reliability consider an Intel AX210 swap.
