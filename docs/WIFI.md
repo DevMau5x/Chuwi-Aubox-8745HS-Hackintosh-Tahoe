@@ -1,5 +1,14 @@
 # WiFi / Bluetooth — card compatibility & swap guide (Chuwi AuBox 8745HS)
 
+## Current result (2026-12-04)
+
+The test machine booted with FranciumOS AirPort_RTW89 **0.7.1** on the stock RTL8852BE.
+Both `com.rtw89.driver` and `com.rtw89.front` were loaded. macOS reported an active
+**WPA2-Personal** connection, an IPv4 address on `en2`, and the default IPv4 route through
+`en2`. A WPA3-only join remains unverified. The older AirportRTW scan and handshake failures
+below describe previous builds. See the [Wi-Fi summary](WIFI-SUMMARY.md) for the migration
+and rollback details.
+
 ## Stock card: Realtek RTL8852BE (`10ec:b852`) — DOES NOT WORK on Tahoe
 
 **Replace it. This is not a tuning problem.** On macOS Tahoe 26.7.x the stock card cannot be used as
@@ -327,3 +336,493 @@ BIOS/`CLKREQ#` question above, not a driver question.
 
 Correction to earlier wording in this file and the README: "no setting fixes it" was too strong for the
 stock card. No *kext or EFI* setting fixes it, but an OCLP-based path does exist.
+
+---
+
+## 2026-12-03 — TESTED: stock RTL8852BE + legacy stack, EFI-only. Stack loads; scanning still fails.
+
+The "Realtek + OCLP" path was implemented and booted. **Result: partial success, WiFi still not
+usable.** Both halves are worth recording, because the positive half contradicts what this file said
+earlier.
+
+### What WORKED — the legacy stack loads with no root patch, no OCLP app, SIP intact
+
+Earlier sections said this path "requires an OCLP Post-Install Root Patch" and "breaks SIP / the
+sealed volume". **For loading the stack, that is not true.** Everything was done from the EFI:
+
+- `IOSkywalkFamily.kext` and `IO80211FamilyLegacy.kext` fetched from
+  `dortania/OpenCore-Legacy-Patcher/payloads/Kexts/Wifi/` (both zip hashes verified against the
+  upstream git blob SHAs).
+- The scan/node bypass applied to **our copy** of the family binary, then ad-hoc signed. Because the
+  patched binary lives in the EFI, **no Apple system file is touched** — the sealed volume and SIP
+  are untouched.
+- Native `com.apple.iokit.IOSkywalkFamily` excluded via `Kernel → Block`; the three kexts injected via
+  `Kernel → Add` after Lilu and AMFIPass.
+
+Verified loaded after boot:
+
+```
+com.apple.iokit.IOSkywalkFamily       (1.0)          <- injected, native excluded
+com.apple.driver.corecapture          (1.0.4)        <- pulled in on demand
+com.apple.iokit.IO80211FamilyLegacy   (1200.12.2b1)
+com.senmiko.AirportRTW                (2.0.0)        <- depends on the Legacy family
+```
+
+The loaded family's UUID `4C07538B-62EB-3D6D-AEF9-93BCDCF45FAB` **matches the patched staged binary
+exactly**, so the bypass bytes really are in the running kernel image — this is not a case of the
+patch silently missing.
+
+Two traps found on the way, both worth knowing:
+
+1. **The identifier is `com.apple.iokit.IO80211FamilyLegacy`**, not plain `IO80211Family`. The native
+   `IO80211Family` (1200.13.1) is a *different* bundle, so it does **not** need blocking. Only
+   Skywalk does.
+2. **Building the driver from source produces a driver bound to the WRONG family.**
+   `AirportRTW/Info.plist` in the source tree requires `com.apple.iokit.IO80211Family 1200.12.2b1`,
+   which the *native, unpatched* family satisfies (1200.12.2b1 ≤ 1200.13.1, compatible back to 1.0).
+   The **release** kext instead requires `com.apple.iokit.IO80211FamilyLegacy 600.0`, which is
+   correct. Use the release artifact, or fix that dependency before building. A source build would
+   appear to work and still return zero networks.
+
+### What FAILED — scan results never reach CoreWLAN
+
+The radio genuinely scans now, which is further than the stock `AirportRTW 2.3.3` ever got:
+
+| Layer | Evidence | State |
+|---|---|---|
+| PCI enumeration | `pci10ec,b852`, `en2` present | works |
+| Driver attached | `AirportRTW 2.0.0` → `IO80211FamilyLegacy` | works |
+| Radio scanning | `RTW89ScanChannelCount` 354 → 1811, `RTW89BeaconProbeCount` 331 → 1205 | works |
+| Driver BSS nodes | **`RTW89AppleScanResultNodeCount = 24`**, real channel/SSID/IE data | works |
+| Apple fetching results | `RTW89AppleScanResultRequestCount` 1060 → 1435 | happens |
+| **Kernel scan-result ioctl** | **`APPLE80211_IOC_SCAN_RESULT`, len[2272] → `return -1`** | **FAILS** |
+| CoreWLAN / menu bar | 0 networks, `Status: Not Associated` | **empty** |
+
+The decisive line, from `airportd`'s **own** auto-join attempts (pid 223), not from a test tool:
+
+```
+airportd[223] (IO80211) Apple80211IOCTLGetWrapper: ifname['en2'] IOCTL type 11/'APPLE80211_IOC_SCAN_RESULT', len[2272] return -1/0xffffffff
+```
+
+So the driver builds 24 nodes but the scan-result ioctl fails inside the kernel every time.
+
+**Location Services was ruled out as the explanation.** It *does* affect an unentitled CLI tool — the
+log says so explicitly:
+
+```
+locationServicesBlockBSSIDAccessForXPCConnection: Location Services disabled for non-entitled client (proc=.../swift-frontend)
+Filtering BSSID and country code from scan results because location services not authorized for pid ...
+```
+
+but the ioctl fails for entitled `airportd` too, and **the menu bar is also empty** (checked by hand).
+So this is a real failure, not a permission artifact of the test.
+
+Also note `RTW89AppleScanRequestState` stays at `1` and `NodeCount` stays at `24` while the result
+request counter climbs — consistent with a node iterator that never completes. Upstream has a commit
+`fix(scan): reset node iterator and wrapping state on new scan request` in exactly this area. That is
+a **hypothesis** about the mechanism, not a confirmed cause.
+
+### No upstream fix available
+
+`achcyano/AirportRTW89` HEAD is **one docs commit** past the `v1.0.0` release, and the tracker has a
+single unrelated issue. The project is a burst of commits from 2026-10-17..21 and its only claimed
+throughput verification is **RTL8922AE on Sequoia**. The **RTL8852BE + Tahoe** combination is listed
+as supported but is unvalidated upstream, and now measured not working here.
+
+### No collateral damage
+
+Blocking Skywalk system-wide did not break anything else: ethernet `en1` active with the default
+route, 4K@65 Hz intact, `debug.phx_hang_kills = 0`, no new WindowServer crash reports, and
+**59 fps** against the ~57 fps baseline.
+
+### The one variable still untested
+
+The README's **OCLP Post-Install Root Patch** ("re-link wireless subsystems") was deliberately
+skipped. It is the only documented step not performed. *Assessment, not a tested conclusion:* since
+the failure is a kernel ioctl return and the same kext binaries are already loaded, root patching is
+unlikely to change it — but OCLP installs them into the kernel collection rather than injecting them,
+so it cannot be ruled out either. Trying it costs SIP and the sealed volume.
+
+### Reproducing / reverting
+
+```bash
+sudo bash scripts/install-legacy-wifi.sh <staged-kext-dir>   # install
+sudo bash scripts/install-legacy-wifi.sh --revert            # undo the config change
+bash scripts/phx-wifi-check.sh                               # layer-by-layer check
+swift scripts/phx-wifi-scan.swift                            # CoreWLAN scan (location-limited)
+```
+
+`scripts/patch-io80211-legacy.py` refuses a wrong-version binary: patterns 1 and 2 must match exactly
+once, and pattern 3 (`0f8553010000`) matches **twice** in OCLP v1.0.0 — at `0xae873` and `0xccfec`. The
+first is taken (as the author's script does) **and** asserted to lie within 4 KiB after pattern 2,
+which holds: `0xae873` is 258 bytes past `0xae771`, inside the same scan routine, while `0xccfec` is
+~125 KB away. The Apple kexts are deliberately **not** committed to this repo.
+
+### Also tried and refuted: resetting the driver's scan state
+
+Because `RTW89AppleScanRequestState` stays at `1`, a stuck node iterator was a plausible mechanism.
+Power-cycling the radio (`networksetup -setairportpower en2 off` / `on`) did **not** help: the state
+stayed `1`, `IOC_SCAN_RESULT` still returned `-1`, and CoreWLAN still saw 0 networks. The driver's node
+count does change across scans (24 → 25 → 15), so the driver is rebuilding its list each time — the
+loss is at the family hand-off, not in the radio or the node list.
+
+### Ruled out: `AA-EION/RTL8852BE-macOS-WiFi` (checked 2026-12-03)
+
+A repo named for exactly this card looks promising but is **an audited, deliberately disabled
+prototype**, not a driver. Its own README and `docs/AUDIT.md` say so:
+
+> The complete rtw89 MAC/firmware/DMA and station integration is not ready, so hardware loading
+> remains disabled. This revision does not provide a working Wi-Fi connection and has no RTL8852BE
+> hardware test result.
+
+> Do not enable an OpenCore boot-time entry for this prototype.
+
+The audit found the earlier baseline **fabricated firmware readiness** (no firmware bytes ever
+reached the device), never read the physical eFuse, and used incompatible AX TX/RX packet layouts.
+Those were contained, not completed: firmware H2C transport, MAC/DLE init, channel setup, IQK and
+calibration are all still missing, and startup is blocked in compiled code — "boot flags do not
+bypass the compiled startup block". There are **no releases**, and the repo was created and last
+pushed on the same day (2026-10-10). Nothing was installed from it.
+
+Two things worth noting rather than dismissing it:
+
+- It presents an **Ethernet-style `en…` interface** with its own menu bar app, like `itlwm` — so even
+  finished it would not use the native WiFi menu.
+- By contrast, the `AirportRTW89` driver tested above **does** boot firmware and scan real air: we
+  measured thousands of channel visits and 25 BSS nodes. So our remaining gap is the macOS family
+  hand-off (`IOC_SCAN_RESULT`), **not** the radio or firmware — this audit is a useful measure of how
+  much further along that driver is.
+
+---
+
+## 2026-12-03 (later) — SCAN FIXED. Root cause found and patched; a second, separate driver bug remains.
+
+### The scan blocker was an ABI size mismatch, not the scan filter — FIXED
+
+The family binary retains full symbols. Disassembling the ioctl handler that returned `-1`:
+
+```
+0000000000078a33 <getScanResult(IO80211Controller*, ..., apple80211req*, bool)>
+  78a77: b8 16 00 00 00         movl $0x16, %eax
+  78a7c: 81 7b 18 8c 04 00 00   cmpl $0x48c, 0x18(%rbx)   ; req_len must == 1164
+  78a83: 0f 85 f9 01 00 00      jne  <error>
+```
+
+`1164` is `sizeof(apple80211_scan_result)` in this Ventura-era family: a 140-byte header plus
+`asr_ie_data[1024]`. Confirmed against the driver's `include/Airport/apple80211_var.h`, and
+`apple80211req` really does place `req_len` at `0x18` / `req_data` at `0x20`.
+`APPLE80211_IOC_SCAN_RESULT` is indeed `11`.
+
+**Tahoe's `airportd` sends `len[2272]`** — the struct grew. So every scan-result request was rejected
+on size *before* the scan filter was consulted. The author's three patches all live in
+`IO80211ScanManager` near `0xae873` and never ran. That is why the driver held 25 real BSS nodes while
+the menu bar stayed empty, and why the same driver works on Sequoia.
+
+**The fix is one byte:** `jne` (`0f 85`) → `jb` (`0f 82`), same compare and displacement. The branch now
+fires only when `req_len < 1164`, so undersized buffers are still rejected and Tahoe's 2272 passes.
+`copyIn`/`copyOut` keep their hardcoded `0x48c` length, so only the first 1164 bytes of the larger user
+buffer are touched — no overflow either way. Implemented as a fourth patch in
+`scripts/patch-io80211-legacy.py`, with a uniqueness check.
+
+**Verified working:** 19 networks listed across 2.4 and 5 GHz, WPA2/WPA3, `error=0`. Previously zero.
+
+Two measurement traps worth recording, both of which produced false FAILs here:
+
+- A trailing `APPLE80211_IOC_SCAN_RESULT ... return -1` is **normal** — it is the iterator's
+  end-of-list sentinel. Judging success by "any -1 present" is wrong.
+- `system_profiler` shows SSIDs as `<redacted>` for an unentitled caller (Location Services). That is
+  redaction, not absence: **count the entries, not the readable names.**
+
+### The remaining bug: EAPOL M2 never reaches the wire (data-frame TX)
+
+The driver logs unconditionally — `XYLog` is `kprintf("%s: " fmt, "itlwm", ...)`, so the prefix is
+**`itlwm`**, not `AirportRTW`, and it goes to the kernel console buffer, readable only via
+`sudo dmesg` (not `log show`). Captured:
+
+```
+itlwm: ieee80211_recv_4way_msg1      <- AP sends M1
+itlwm: ieee80211_send_4way_msg2      <- driver builds M2
+itlwm: ieee80211_send_eapol_key
+itlwm: ieee80211_eapol_key_mic       <- MIC computed
+   ... repeats 3-4x ...
+itlwm: ieee80211_recv_deauth
+itlwm: Deauth received, reason 15    <- 4-WAY HANDSHAKE TIMEOUT
+```
+
+**Reason 15 = the AP never received a valid M2.** The driver runs its *own* OpenBSD net80211
+supplicant (not Apple's `RSNSupplicant`), builds M2 and computes the MIC, but the frame — EAPOL is a
+*data* frame — never transmits. Corroborating counters:
+
+| Counter | Value | Meaning |
+|---|---|---|
+| `AuthTxAckCount` / `AssocTxAckCount` | 199 / 206 | **management TX works** |
+| `ActionTxAckCount` | 1555 | management TX works |
+| `DataTxCount` / `TxDescDataCount` | 865 / 786 | data frames *counted* |
+| `TxAvailableSlots` | **255, never consumed** | never entered a TX ring |
+| `TxReportCount` / `TxReportAttempts` | **0 / 0** | no TX completions |
+| `OutputQueueActive` / `OutputQueueLength` | 0 / 0 | output queue idle |
+| `ProtectedTxCount`, `LastTxCipher` | 0, 0 | no keys — handshake never finished |
+| `AssociationRecoveryTriggerCount` | 192 and climbing | re-associating in a loop |
+
+So: management frames transmit, data frames silently do not. No TX error is logged anywhere.
+
+### Hypotheses tested and REFUTED (both were mine)
+
+1. **Private Wi-Fi Address / MAC randomization.** airportd logged it would associate as
+   `1a:83:fe:c7:d6:f4` while the driver and interface stayed on `48:bc:0e:50:e5:c4`, which looked like
+   a PTK derivation mismatch. Turning the private address off changed nothing — keys still never
+   installed. **Refuted.**
+2. **The router's WPA2/WPA3 mixed mode.** The saved network was `security=wpa3-transition`. A
+   **Poco F7 hotspot** on a different AP and channel reproduced the identical reason-15 timeout.
+   **Refuted — the AP is not involved.**
+
+Also checked and ruled out: the driver's TX descriptor definitions in `rtw/hal_rtw89/driver/txrx.h`
+**do** match Linux's AX layout (`TXWD_BODY0_WP_OFFSET`, `BODY1_ADDR_INFO_NUM`,
+`BODY2_MACID/QSEL/TXPKT_SIZE`), so this is not the naive-port descriptor error documented in the
+`AA-EION` audit. And `setCIPHER_KEY` in `AirportRTW/AirportSTAIOCTL.cpp` is **correct** — PTK (flags 4)
+and GTK (flags 0) both call `setPTK`/`setGTK` and post `APPLE80211_M_RSN_HANDSHAKE_DONE`. It is simply
+never called, because the handshake dies first.
+
+### What a fix would require
+
+The defect is inside the driver's data-TX submission path, so it needs a source change and a rebuild.
+Two practical obstacles:
+
+- **Xcode is not installed on this machine** (only Command Line Tools), and the project builds via
+  `xcodebuild` — there is no Makefile. A rebuild means installing Xcode first.
+- The release kext compiles **only** `AirportRTWInterface` (the legacy IO80211 interface). There is no
+  Ethernet/Skywalk variant in the binary, so there is no plist-only way to switch to a different TX
+  path.
+
+A plausible mechanism, **not yet confirmed**: `RTW89TxDescMacId = 0`. On rtw89, data TX needs a station
+MACID registered with the firmware via H2C; management frames do not. If the station is never added,
+data TX would fail while management works — which is exactly the observed split.
+
+### Current honest status
+
+**Scanning works. Networking does not.** The card discovers and lists networks, associates, and then
+gets deauthenticated with reason 15 every time. No IP, no traffic. Ethernet remains the working path.
+
+---
+
+## Update: the TX-path diagnosis above is refuted by the driver's own counters
+
+The section above concluded the defect was in data-TX submission, with `RTW89TxDescMacId = 0` as a
+plausible mechanism. **Both are wrong**, and the release kext's own diagnostics prove it:
+
+```
+[RTW89-DIAG][EAPOL][TXRPT] raw=0x00 done=1 retry_limit=0 lifetime=0 macid_drop=0 ring_tx=4814 ring_ack=4803
+```
+
+`done=1`, `macid_drop=0`, and the ring counters advance: **M2 is transmitted and 802.11-ACKed by the
+AP.** MACID 0 is accepted. Furthermore `ieee80211_recv_4way_msg1` runs on every attempt, which means
+unicast **data** frames are also received, LLC-decapsulated and EAPOL-parsed correctly. So the data
+path is proven working in *both* directions; an open-network test would add nothing.
+
+An AP that ACKs M2 and then re-sends M1 with a *new* replay counter (observed: 1,2,3,4, then restart
+at 1) is not failing to hear us — it is **rejecting M2's contents** and restarting the handshake.
+
+### Also refuted, by reading the source and the frame bytes
+
+- **`AKM_PSK | AKM_SHA256_PSK` OR'd together** ([AirportRTW.cpp:171](AirportRTW/AirportRTW.cpp)) is a
+  *capability mask*, not a selection. `ieee80211_choose_rsnparams()`
+  (`ieee80211_node.c:1592-1605`) narrows it to exactly one AKM, preferring SHA256-PSK. Not a bug.
+- **SHA256 AKM / PMF selected wrongly.** The captured M2 carries key info `0x010a` → descriptor
+  version **2 = HMAC-SHA1-128**, i.e. plain WPA2-PSK was negotiated, and the AP agrees (its M1 passes
+  the descriptor gate at `ieee80211_pae_input.c:146`, which would drop a mismatched version).
+- **PSK clobbered by ioctl ordering.** `ieee80211_ioctl_setwpaparms()` does not touch `ic_psk` or
+  `IEEE80211_F_PSK`; only `ieee80211_disable_rsn()` does. The `memcpy` at `AirportRTW.cpp:174` survives.
+- **MIC/KDF/M2 construction.** `ieee80211_prf`, `ieee80211_kdf`, `ieee80211_derive_ptk`,
+  `ieee80211_eapol_key_mic` and `ieee80211_send_4way_msg2` are faithful OpenBSD, and the same code
+  works in itlwm on hackintoshes. M2 is `memset` to zero before use, so the MIC field starts clean.
+
+### The real obstacle: the evidence is truncated, not the theory
+
+Two fields decide this, and neither is visible in the log:
+
+| offset in M2 | field | why it matters |
+|---|---|---|
+| 113..128 | Key MIC | what the AP validates |
+| 131..152 | RSN IE | must byte-match the Association Request's RSN IE |
+
+The driver dumps only the **first 64 bytes** of each tagged frame —
+`for (i = 0; i < min_t(u32, skb->len, 64); i += 16)` in `rtw/hal_rtw89/driver/core.c`. M2 is 153 bytes
+and the Association Request is 124, so both cut off before the interesting part.
+
+**No Xcode is needed to lift that cap.** `min_t(u32, skb->len, 64)` compiles to two identical 13-byte
+sequences (loop preheader `0x43b77` and latch `0x43ba4`); replacing each with `mov eax, 0x200` plus
+NOPs raises the cap to 512 without changing any instruction length. It is safe to drop the `min`
+entirely because the chunk function already clamps every read (`if (off >= len) return;`). The
+`cmovb` must be removed with the `cmp`, or `eax` would depend on a stale carry flag.
+
+Scripts: `scripts/find-rtw89-dump-cap.py` (locates the sites), `scripts/patch-rtw89-dump-cap.py`
+(patches a copy, gated on both sites and their spacing), `scripts/install-rtw89-dump-cap.sh`
+(ESP install, backs up first, `--revert`), `scripts/decode-rtw89-eapol.py` (reassembles the rows and
+compares the two RSN IEs).
+
+### Current honest status
+
+Unchanged: **scanning works, joining does not.** What has changed is that the failure is now confined
+to M2's MIC or its RSN IE, and the next capture will show which.
+
+---
+
+## 2026-12-04 — the POCO F7 test: the AP is genuinely WPA2, but macOS's saved profile is not
+
+The summary's leading hypothesis was WPA2/WPA3 **transition mode**: macOS picks SAE, the driver
+fakes WPA2, the two PMKs differ, the MIC can never match. The free test for it was "set the AP to
+WPA2-PSK only and join". That test has now effectively been run — the **POCO F7 hotspot is WPA2-only
+and joining still fails** — and airportd's own log says why the hypothesis does not hold here.
+
+### Measured, from airportd (not from the phone's UI)
+
+```
+AUTO-JOIN: Already associated and network transition is not allowed
+  (ssid=<redacted> (453735963), security=wpa2-personal,
+   rsn=[mcast=aes_ccm, bip=none, ucast={ aes_ccm }, auths={ psk }, mfp=no, caps=0xC],
+   channel=2g1/20, rssi=-45,
+   match=[ ... security=wpa3-transition, privateMAC=[...],
+           addedAt=[2026-12-03 21:35:35.619 +0100 (reason=WiFi Menu)] ])
+```
+
+The SSID is `POCO F7_2652` (`networksetup -listpreferredwirelessnetworks en2`). Two different
+security values in one line, and they are not the same thing:
+
+| field | value | what it is |
+|---|---|---|
+| `security=` on the BSS | **wpa2-personal**, `auths={psk}`, `mfp=no` | the AP's **RSN IE off the air**, parsed by Apple |
+| `security=` inside `match=[…]` | **wpa3-transition** | the **saved profile**, stored 2026-12-03 21:35 |
+
+So the phone really is broadcasting plain WPA2-PSK / CCMP / no PMF — **the transition-mode
+hypothesis is refuted for this AP by direct measurement**, not by inference. What is left is that
+macOS still holds the profile it created when the hotspot *was* in transition mode.
+
+**Hypothesis (tested 2026-12-04, REFUTED — see below):** airportd drives the join from that stale
+profile, so the auth type and key material it hands the driver are not the ones a plain-WPA2 join
+needs.
+
+**Test run:** the profile was deleted, the radio power-cycled, and the network rejoined so macOS
+built a fresh profile from the current RSN IE.
+
+```bash
+networksetup -removepreferredwirelessnetwork en2 "POCO F7_2652"
+networksetup -setairportpower en2 off && sleep 3 && networksetup -setairportpower en2 on
+# then rejoin with the password
+```
+
+**Result: still fails, identically.** The new join logs the AP with **no stale `match=[…]` clause**:
+
+```
+AUTO-JOIN: Updated associated network (ssid=… (453735963), security=wpa2-personal,
+  rsn=[mcast=aes_ccm, bip=none, ucast={aes_ccm}, auths={psk}, mfp=no, caps=0xC],
+  channel=2g11/20, rssi=-57)
+…
+Failed to associate … error code -3905, retrying
+Join timed out and not the last attempt, stop EAPOL and disassoc
+```
+
+`RTW89LastAssocResponseStatus = 0` (association accepted), `ProtectedTxCount = 0`,
+`LastTxCipher = 0`, `DHCPTxCount = 0`, `ifconfig en2` inactive with no `inet`.
+So **the stale profile was real but is not the cause.** Both AP-side and profile-side security
+explanations are now eliminated by measurement: a genuinely WPA2-PSK AP, joined from a genuinely
+WPA2-PSK profile, still cannot complete the handshake.
+
+One variable is still live and was *not* eliminated by this test: airportd continues to log
+`WFMacRandomisation : Private mac address being used : b6:fc:6d:70:14:b9` — a fresh random MAC per
+attempt — while the interface stays on `48:bc:0e:50:e5:c4`. Turning Private Wi-Fi Address off for
+the new profile is still worth doing, but the earlier "refuted" verdict on it rested partly on
+driver log lines that print two MACs through the shared `ether_sprintf` buffer (see below), so it
+deserves one clean retest rather than being assumed away.
+
+### A second, separate problem: airportd stops retrying while the driver claims "associated"
+
+After the join times out, the log shows:
+
+```
+Failed to associate to Wi-Fi network <redacted>, returned error code -3905, retrying
+Join timed out and not the last attempt, stop EAPOL and disassoc
+...
+AUTO-JOIN: Already associated and network transition is not allowed
+AUTO-JOIN: Scheduling auto-join retry attempt in 480328ms
+```
+
+`RTW89Net80211State = 4` (`IEEE80211_S_RUN`): the driver entered RUN on the Association Response,
+**before** the 4-way handshake finished, and never left. Apple therefore believes the interface is
+associated, refuses to re-run auto-join, and backs off for ~8 minutes — while there is no IP. This
+is why the machine sits "half connected" instead of visibly retrying. Any retest should power-cycle
+the radio first (`networksetup -setairportpower en2 off` / `on`) so the state is not carried over.
+
+### Which supplicant is actually running — settled, and it is deliberate
+
+The driver has two mutually exclusive builds:
+
+- `USE_APPLE_SUPPLICANT`: EAPOL is passed straight up to Apple's supplicant
+  (`ieee80211_input.c`), and the Association Request uses `ic->ic_rsn_ie_override` — the RSN IE
+  Apple built (`ieee80211_output.c`).
+- otherwise: the driver runs its **own OpenBSD net80211 supplicant**.
+
+The loaded release kext is the **second** kind. Two independent proofs: the binary contains
+`"Duplicate EAPOL packet to user space"`, a string that exists only in the `#else` branch, and the
+kernel log shows `ieee80211_recv_4way_msg1` / `send_4way_msg2` / `eapol_key_mic` running.
+
+This is **not** a misconfiguration. Mapping every build config in `AirportRTW.xcodeproj`:
+
+| target | `USE_APPLE_SUPPLICANT` |
+|---|---|
+| High Sierra … Monterey (`__MAC_10_13` … `__MAC_12_0`) | **defined** |
+| Ventura (`__MAC_13_0`), Sonoma 14.0, Sonoma 14.4 | **not defined** |
+
+The author switched to the driver's own supplicant from Ventura onwards, and that is the path
+verified upstream on Sequoia. So "just build with `USE_APPLE_SUPPLICANT`" would revert a deliberate
+decision, not fix an oversight. It remains a cheap experiment, but it is not the obvious answer.
+
+### A logging trap that invalidates MAC comparisons: `ether_sprintf`
+
+`ieee80211_var.h` defines:
+
+```c
+static char* ether_sprintf(const uint8_t *ap)
+{
+    static char etherbuf[18];               /* ONE shared buffer */
+    snprintf(etherbuf, sizeof(etherbuf), "%6D", ap, ":");
+    return (etherbuf);
+}
+```
+
+Any single `XYLog`/`printf` with **two** `ether_sprintf()` arguments prints the same address twice —
+whichever the compiler evaluated last. Several driver lines do exactly that, including the
+`PTKDIAG … ap=%s self=%s` line added earlier. **A "the two MACs match" conclusion drawn from such a
+line is worthless.** Compare MACs from frame bytes, or format them into separate buffers first.
+
+### Corrections to earlier notes in this repo
+
+- **"Xcode is not installed"** is out of date. `/Applications/Xcode-16.4.0.app` is present and its
+  `xcodebuild` is a universal binary with an **x86_64** slice, so it is usable on this AMD machine.
+  The only thing missing is the licence: `xcodebuild` exits with *"You have not agreed to the Xcode
+  license agreements"*. `sudo xcodebuild -license accept` (with
+  `DEVELOPER_DIR=/Applications/Xcode-16.4.0.app/Contents/Developer`) clears it.
+- **`phx-wifi-check.sh` reported a false "0 networks / FAIL".** Tahoe renamed the profiler section
+  from `Other Local Wi-Fi Networks` to `Local Wi-Fi Networks`; the script matched the longer name
+  only. Fixed to match both. Scanning is fine — **27 networks** on the re-run.
+
+### Tooling added for the next capture
+
+| Script | Purpose |
+|---|---|
+| `scripts/phx-wifi-capture.sh` | Read-only bundle: `sudo dmesg` + ioreg counters + airportd's join/security lines + ioctl lengths, taken together before the kernel buffer wraps |
+| `scripts/verify-rtw89-handshake.py` | Recomputes PSK → PTK → MIC offline from the capture and reports **which stage** diverges. Passphrase read with echo off, never stored |
+| `patches/rtw89-ptk-diag-and-legacy-dep.patch` | Source diagnostics: `PTKDIAG`/`PTKDIAG2` (AKM, PMK/KCK fingerprints, both MACs, both nonces) and `EAPOLTX`/`EAPOLTXHEX` (**the whole M2**, so the MIC at 81..96 and the RSN IE are visible) |
+
+The release kext dumps only the first 64 bytes of an encapsulated frame, which stops before both
+fields that decide this. The patch adds the dump **in source**, honouring the "no more binary
+patching of this driver" rule. All four touched files pass `clang -fsyntax-only` in **both**
+supplicant modes.
+
+`verify-rtw89-handshake.py` was self-tested against a synthetic, known-good M2 (all four stages
+report MATCH) and against a wrong passphrase (stages 1–3 report MISMATCH).
+
+### Status
+
+Unchanged: **scanning works, joining does not.** What changed is that the AP-side explanation is
+now measured and eliminated for this network, a stale-profile mismatch is measured and untested,
+and the capture that would settle the key derivation is prepared.

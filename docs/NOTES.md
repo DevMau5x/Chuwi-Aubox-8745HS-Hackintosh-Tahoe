@@ -2,6 +2,18 @@
 
 What we tried, what worked, and why — so you don't repeat the dead ends.
 
+## Hardware
+
+| Component | Configuration |
+| --- | --- |
+| CPU | Ryzen 7 8745HS, 8 cores / 16 threads, Zen 4 Hawk Point |
+| GPU | Radeon 780M RDNA3, PCI `1002:1900` rev b3 |
+| Wireless | Realtek RTL8852BE, PCI `10ec:b852` |
+| Ethernet | Two Realtek RTL8125 2.5 GbE ports |
+| Audio | Conexant `14f1:1f87` on AMD HDA `1022:15e3`, plus GPU audio `1002:1640` |
+| Display ports | Full-size DisplayPort, HDMI, two USB-C ports |
+| Boot configuration | 8 GB UMA, `MacPro7,1` SMBIOS |
+
 ## GPU acceleration (nullarc)
 - Stock nullarc release lacks the HDMI-only mini-PC fixes. Working PhxAccel = QiRanChenk
   `hibernate-resume` branch (wake gate `phxfb_wake`/`forceWake`, PhxBringup sleep-hold/VMID-resume)
@@ -36,11 +48,26 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
   **Reliable workaround: never power-cycle the display** — `sudo pmset -a displaysleep 0 disablesleep 1`.
 
 ## USB audio (class-1 / Full-Speed DACs)
-- ADAM D3V enumerates Full-Speed (12 Mbps, bcdUSB 1.1), class-1 isochronous. Symptom: fast mini-loop.
+- The test device enumerates Full-Speed (12 Mbps, bcdUSB 1.1), class-1 isochronous. Symptom: fast mini-loop.
 - Ruled out: xHCI interrupt mode (WujieXhciIntx INTx vs PhxXhciKick polling), CPU idle/PM
   (AMDRyzenCPUPowerManagement + ryzenidle=1), sample rate (44.1/48k), port/controller (USB-C and USB-A).
-- Analog jack (HDA) is clean. Reliable fix: analog jack or a High-Speed/class-2 USB DAC.
-  A powered USB-2 hub (transaction translator) is an untested possible workaround.
+- **The loop also stalls VIDEO playback system-wide** whenever the USB audio device is the default output
+  (macOS auto-selects it on plug-in). Video pauses/resyncs a few times a second and looks like a
+  GPU fault. Measured: 107 stream starts / 2 min on USB audio, 0 in 25 s after switching to analog.
+  **Check the default output device before debugging video stutter.**
+- BIOS avenue mostly exhausted — see [USB-C-BIOS-TESTS.md](USB-C-BIOS-TESTS.md). Global C-state
+  Control = Disabled tested 2026-12-04: **no effect** (141/s vs 137/s baseline), reverted. This
+  BIOS's FCH USB page has only controller/port enables — **no PHY power-down or clock gating**.
+  Remaining concrete knob: **USB4 RT1 Router Enable = Disabled** (RT0 is already off), mainly
+  as a USB-C DisplayPort test.
+- Confirmed working on 2026-12-04: direct Chuwi USB-A → USB-C audio, the Apple Keyboard
+  Hub, and the analog jack (HDA). See [USB-AUDIO.md](USB-AUDIO.md#10-working-connections-and-usb-c-file-transfers).
+- **See [USB-AUDIO.md](USB-AUDIO.md)** (2026-12-04) for the full investigation: the loop is a
+  `usbaudiod` watchdog restart cycle at ~5 Hz; only ~136 of ~1000 expected isochronous transfers/s
+  actually happen; the in-kernel driver (`usbaudio_useKEXT=1`) loops too, so the fault is below both
+  audio drivers. Also documents the four injectable override keys and the OpenCore `boot-args` trap.
+- **Do NOT set `wujiexhci=0` (native MSI)** — tested 2026-12-03, it destabilises the machine (GPU
+  bring-up hung and latched itself off). Keep `wujiexhci=1`.
 
 ## CPU / power
 - `AMDRyzenCPUPowerManagement` + `ryzenidle=1` tested then **REMOVED** (no USB-audio benefit, caused

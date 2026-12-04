@@ -1,0 +1,3 @@
+label	date	controller	speed	seconds	transfers	rate_per_s	restarts	trips	spurious	verdict
+baseline	2026-12-04 09:09	XHC3	1	7.165	979	137	38	104	0,0,0,0	FAIL
+cstate-off	2026-12-04 09:19	XHC3	1	6.974	986	141	38	114	0,0,0,0	FAIL
