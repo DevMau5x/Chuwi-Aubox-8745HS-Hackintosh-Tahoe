@@ -3,14 +3,28 @@
 set -euo pipefail
 
 [[ $EUID -eq 0 ]] || { echo "Run the desktop trial with sudo." >&2; exit 1; }
+# phxfb-boot is consumed by the primary framebuffer and rearmed by PhxBoot
+# only after WindowServer has passed the graphics startup checks.
+if [[ -e /Users/Shared/gpu/phxboot-off || -e /var/db/phxboot.pending ]] ||
+   ! /usr/sbin/nvram phxfb-boot >/dev/null 2>&1; then
+    echo "Graphics startup has not finished. Wait for PhxBoot to finish before enabling USB-C." >&2
+    exit 1
+fi
+if [[ ${1:-} == --check-ready && $# -eq 1 ]]; then exit 0; fi
 [[ $# -eq 1 && ( $1 == 60 || $1 == 144 ) ]] || { echo "Usage: $0 60|144" >&2; exit 2; }
 refresh=$1
 lanes=2
 if [[ $refresh == 144 ]]; then lanes=4; fi
 
 stage=$(cd "$(dirname "$0")" && pwd)
-source_path=$(/usr/bin/find /Users/k/hackintosh-work/mechrevo -name plan_dp_pre.txt -print -quit)
-source=$(dirname "$source_path")
+if [[ -d "$stage/plans" ]]; then
+    source="$stage/plans"
+    vbios="$stage/vbios.bin"
+else
+    source_path=$(/usr/bin/find /Users/k/hackintosh-work/mechrevo -name plan_dp_pre.txt -print -quit)
+    source=$(dirname "$source_path")
+    vbios=/Users/k/Desktop/hackintosh-dump/vbios.bin
+fi
 tool="$stage/dmubboot"
 phxctl=/Users/Shared/gpu/phxctl/phxctl
 r() { "$phxctl" regs "$1" | /usr/bin/awk 'NF == 2 {print $2}'; }
@@ -41,7 +55,7 @@ if (( dmub != 3 )); then
     upload=$("$phxctl" loadfw /Users/Shared/gpu/fw/dcn_3_1_4_dmcub.bin 256 350368 51 0x900000)
     printf '%s\n' "$upload"
     [[ $upload == *'kr 0x00000000  status 0x00000000'* ]]
-    "$tool" start /Users/k/Desktop/hackintosh-dump/vbios.bin
+    "$tool" start "$vbios"
 fi
 
 plans=$(/usr/bin/mktemp -d /private/tmp/aubox-usbc-plan.XXXXXX)
@@ -99,7 +113,15 @@ desktop_online=1
 echo "ARZOPA desktop requested at ${refresh} Hz. Press Return here to turn it off."
 "$phxctl" regs 0x5001 0x5081 0x508c 0x5872 0x58c8 0x58cc
 if [[ ${AUBOX_MENU_STAY:-0} == 1 ]]; then
-    while [[ ! -f $stop_request ]]; do /bin/sleep 1; done
+    while [[ ! -f $stop_request ]]; do
+        /bin/sleep 1
+        sense=$(r 0x53ec) || continue
+        if [[ $sense =~ ^0x[0-9a-fA-F]+$ ]] && (( (sense & 0x10) == 0 )); then
+            /bin/sleep 1
+            sense=$(r 0x53ec) || continue
+            if [[ $sense =~ ^0x[0-9a-fA-F]+$ ]] && (( (sense & 0x10) == 0 )); then break; fi
+        fi
+    done
 else
     read -r _ || true
 fi

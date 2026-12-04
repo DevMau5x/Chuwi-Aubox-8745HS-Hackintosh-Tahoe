@@ -60,6 +60,20 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
   at 60 Hz.
   The experimental framebuffer was armed for one boot. A manual command set the USB-C link
   and timing after login.
+- **Arming the second framebuffer from OpenCore**: PhxAMDFB publishes head 1 only when NVRAM
+  `phxfb-usbc-test` is set, and `takeBootArming` removes the variable and commits NVRAM as it
+  takes it — one boot per arming, so a boot that panics after that point comes back without it.
+  `EFI/OC/config.plist` now carries the variable in `NVRAM/Add` under the Apple boot GUID
+  `7C436110-AB2A-4BBB-A880-FE41995C9F82`, which OpenCore writes before boot.efi runs, so it is
+  present again on every boot and the menu is meant to survive a restart. Add the same key to an
+  installed EFI with
+  [`install-usbc-framebuffer-arming.sh`](../scripts/install-usbc-framebuffer-arming.sh)
+  (`--remove` reverses it). **Not yet confirmed on a boot here**: after restarting,
+  `ioreg -rc PhxAMDFB -d1` should list `PhxFBHead` 0 and 1, and `fb1cfg show` should answer.
+  This leaves the existing fail-safe intact: head 1 is created by head 0's start, which still
+  requires `phxfb-boot`, and `phxfb-boot` is deliberately kept out of `NVRAM/Add` —
+  [`phxboot.sh`](../scripts/phxboot.sh) arms it only after a good boot. `sudo nvram -d phxfb-boot`
+  then a restart is a one-boot escape to the firmware framebuffer without editing the EFI.
 - [`phx-display-probe.sh`](../scripts/phx-display-probe.sh) reports the macOS and PhxAMDFB modes.
   Run it in Terminal with `--hardware` to read the GPU's HPD status and sample the OTG0 frame
   counter for three seconds. Compare with the USB-C display unplugged and plugged in while the

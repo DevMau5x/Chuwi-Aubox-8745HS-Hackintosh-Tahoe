@@ -17,9 +17,10 @@ case "$state" in
     *) echo "Unexpected USB-C framebuffer state."; exit 1 ;;
 esac
 [[ $previous != "$rate" ]] || exit 0
+"$script" --check-ready
 if [[ $previous ]]; then
-    pid=$(ps -axo pid=,uid=,command= | awk -v cmd="/bin/bash $script $previous" '
-        $2 == 0 { pid=$1; sub(/^ *[0-9]+ +[0-9]+ +/, ""); if ($0 == cmd) print pid }')
+    pid=$(ps -axo pid=,uid=,command= | awk -v cmd="/bin/bash $script $previous" -v service="/bin/bash /Library/Application Support/AuBox Displays/desktop-usbc.sh $previous" '
+        $2 == 0 { pid=$1; sub(/^ *[0-9]+ +[0-9]+ +/, ""); if ($0 == cmd || $0 == service) print pid }')
     [[ $pid =~ ^[0-9]+$ ]] || { echo "Could not identify the active USB-C session."; exit 1; }
     # Managed workers also check this stop request if TERM was inherited ignored.
     touch "/private/var/run/aubox-usbc-stop.$pid"

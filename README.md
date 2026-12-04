@@ -35,13 +35,20 @@ Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer 
 AuBox Displays is a menu-bar app for the tested AuBox and ARZOPA setup. It switches
 the ARZOPA between 1080p60 and 1080p144 while the primary DisplayPort display stays
 at its firmware-selected mode. Both refresh rates worked in an extended desktop
-during the driver trials. The menu-bar app was verified to launch. Switching
-from the app still needs a live test.
+during the driver trials. The menu-bar app was verified to activate 1080p144. Automatic
+activation after restart still needs a live test.
 
-The app requires the experimental second framebuffer to be enabled for the current
-boot and a working AuBox USB-C runtime. It requests administrator authentication
-to switch modes. The runtime must already have the board-specific `dmubboot`
-and `fb1cfg` tools, timing plans, firmware, and the validated ARZOPA EDID. The
+The app requires the experimental second framebuffer and a working AuBox USB-C runtime.
+`EFI/OC/config.plist` supplies the framebuffer's `phxfb-usbc-test` flag from OpenCore's
+`NVRAM/Add` block, so it is armed on every boot instead of one. To add the same key to an
+already-installed EFI, run
+[`scripts/install-usbc-framebuffer-arming.sh`](scripts/install-usbc-framebuffer-arming.sh)
+with `sudo`; it changes only that key and backs the config up first. The flag only publishes
+the second framebuffer. The ARZOPA stays dark in a dual-display setup until a
+mode is selected. Wait for PhxBoot to finish its graphics startup checks before
+switching modes. The app requests administrator authentication for the switch.
+The runtime must already have the board-specific
+`dmubboot` and `fb1cfg` tools, timing plans, firmware, and the validated ARZOPA EDID. The
 desktop helper also refers to local paths for the plan sources and VBIOS. This
 repository includes the app and switch helpers. Hardware support for other USB-C
 ports, machines, or monitors needs separate validation.
@@ -49,8 +56,20 @@ ports, machines, or monitors needs separate validation.
 With the experimental runtime already set up, copy `menu-switch.sh` and
 `desktop-usbc.sh` from [the app source](tools/aubox-displays) into that runtime
 directory and run `tools/aubox-displays/build.sh /path/to/runtime`. Open the app
-from `~/Applications`. See [display test notes](docs/NOTES.md#display-dp-vs-hdmi-vs-usb-c)
+from `~/Applications`. The app is menu-bar only, so macOS does not relaunch it at
+login: run [`tools/aubox-displays/install-login-item.sh`](tools/aubox-displays/install-login-item.sh)
+as yourself, not with `sudo`, to install a per-user LaunchAgent that starts it at
+every login. `--remove` undoes it, and the app's output goes to
+`~/Library/Logs/AuBoxDisplays.log`. See [display test notes](docs/NOTES.md#display-dp-vs-hdmi-vs-usb-c)
 for the verified configurations.
+
+Automatic ARZOPA activation is available through
+[`install-auto-activation.sh`](tools/aubox-displays/install-auto-activation.sh).
+Run the installer once with administrator privileges and the validated runtime
+and timing-plan directories. The service waits for PhxBoot to finish, checks
+that DisplayPort is primary, and verifies the ARZOPA's EDID before trying
+1080p144, with 1080p60 as a fallback. It leaves single-display boot timing to
+the firmware. Automatic activation needs no password after installation.
 
 ## Documentation
 
