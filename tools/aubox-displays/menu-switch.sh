@@ -21,22 +21,32 @@ if [[ $previous ]]; then
     pid=$(ps -axo pid=,uid=,command= | awk -v cmd="/bin/bash $script $previous" '
         $2 == 0 { pid=$1; sub(/^ *[0-9]+ +[0-9]+ +/, ""); if ($0 == cmd) print pid }')
     [[ $pid =~ ^[0-9]+$ ]] || { echo "Could not identify the active USB-C session."; exit 1; }
-    kill -TERM "$pid"
+    # Managed workers also check this stop request if TERM was inherited ignored.
+    touch "/private/var/run/aubox-usbc-stop.$pid"
+    kill -TERM "$pid" 2>/dev/null || true
     for ((i=0;i<60;i++)); do
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then echo "The previous mode did not shut down."; exit 1; fi
+    if kill -0 "$pid" 2>/dev/null; then
+        rm -f "/private/var/run/aubox-usbc-stop.$pid"
+        echo "The old USB-C worker could not stop. Rearm the experimental framebuffer and restart once to replace it."
+        exit 1
+    fi
+    rm -f "/private/var/run/aubox-usbc-stop.$pid"
 fi
 start_mode() {
     local target=$1 log child current
     log=$(mktemp /private/tmp/aubox-switch.XXXXXX)
     child=$(/usr/bin/python3 - "$script" "$target" "$log" <<'LAUNCH'
 import os
+import signal
 import subprocess
 import sys
 
 script, target, logfile = sys.argv[1:]
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
 with open(logfile, "ab") as output:
     worker = subprocess.Popen(
         ["/bin/bash", script, target],

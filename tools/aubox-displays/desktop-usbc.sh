@@ -47,6 +47,7 @@ fi
 plans=$(/usr/bin/mktemp -d /private/tmp/aubox-usbc-plan.XXXXXX)
 pipe_changed=0
 desktop_online=0
+stop_request="/private/var/run/aubox-usbc-stop.$$"
 clock_mask=$(r 0x176)
 [[ $clock_mask ]]
 cleanup() {
@@ -60,6 +61,7 @@ cleanup() {
         w 0x176 "$clock_mask" || true
         w 0x36b8 0x10080001 || true
     fi
+    /bin/rm -f "$stop_request"
     /bin/rm -rf "$plans"
 }
 trap cleanup EXIT
@@ -97,7 +99,7 @@ desktop_online=1
 echo "ARZOPA desktop requested at ${refresh} Hz. Press Return here to turn it off."
 "$phxctl" regs 0x5001 0x5081 0x508c 0x5872 0x58c8 0x58cc
 if [[ ${AUBOX_MENU_STAY:-0} == 1 ]]; then
-    while :; do /bin/sleep 1; done
+    while [[ ! -f $stop_request ]]; do /bin/sleep 1; done
 else
     read -r _ || true
 fi
