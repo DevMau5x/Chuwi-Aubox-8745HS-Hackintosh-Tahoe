@@ -1910,7 +1910,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>-v keepsyms=1 revpatch=cpuname,sbvmm ipc_control_port_options=0 -amfipassbeta amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 alcid=21 phxkick=0 wujiexhci=1</string>
+				<string>-v keepsyms=1 revpatch=cpuname,sbvmm ipc_control_port_options=0 -amfipassbeta amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 alcid=21 phxkick=0 wujiexhci=1 shda-lang=en</string>
 				<key>csr-active-config</key>
 				<data>
 				fwgAAA==

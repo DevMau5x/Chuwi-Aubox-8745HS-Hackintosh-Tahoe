@@ -1,6 +1,6 @@
 # USB audio on the Chuwi AuBox 8745HS
 
-Status: **Chuwi USB-A → USB-C audio works directly. The Apple Keyboard Hub also works.**
+Status: **The tested USB audio device plays cleanly through the keyboard hub or directly over USB-A with the mouse receiver connected.**
 With the earlier direct USB-C connection, the USB audio device stream restarted about every **200 ms**. A live
 USB → analog → USB comparison reproduced **35 watchdog-driven restart requests per USB run**
 and **zero on analog** (§2). This explains why video pauses when routed to the USB audio device. The prior
@@ -249,6 +249,21 @@ On 2026-12-04 the user confirmed clean playback with a **USB-A to USB-C data cab
 the Chuwi to the USB audio device. IORegistry confirmed the USB audio device attached directly to `XHC0` at
 `60200000`, alongside the keyboard hub. This shows the hub is optional on the working
 USB-A port. The earlier direct USB-C audio failure remains unexplained.
+
+### Receiver dependency and software test
+
+The USB audio device was attached directly to `XHC0`. The mouse receiver was attached
+through the keyboard hub on the same controller. One capture showed the first audio
+watchdog restart about 236 ms after receiver removal, followed by 14 restart requests
+in total before the receiver reconnected. The audio stream then stayed open for 11.7 s
+without another watchdog request. The keyboard-hub audio path was verified earlier
+with no separate receiver-out control.
+
+The experimental `AuBoxXhciAudioTest` kext loaded, found `XHC0`, and detected active
+playback. It reported 94,136 misses and zero signals. The test did not reach Apple's
+interrupt handler, so it leaves the interrupt timing hypothesis unresolved. The
+repository EFI excludes the experimental kext. The SSD experiment can be disabled
+by restoring its saved `config.plist.pre-xhci-audio-test` and rebooting.
 
 The Chuwi's USB-C port is expected to work with ordinary USB storage. Storage uses bulk
 transfers with retries, while the USB audio device uses time-sensitive isochronous transfers. No

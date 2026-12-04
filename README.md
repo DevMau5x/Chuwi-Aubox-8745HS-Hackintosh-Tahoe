@@ -14,7 +14,7 @@ Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer 
 | Full-size DisplayPort | 4K at 60 Hz with HiDPI |
 | Ethernet | Both RTL8125 ports |
 | Stock RTL8852BE Wi-Fi | WPA2-Personal connection verified with AirPort_RTW89 0.7.1 on the test machine |
-| Audio | Built-in analog jack. A tested full-speed USB audio device works with a USB-A to USB-C cable and through the Apple Keyboard Hub |
+| Audio | Built-in analog jack. A tested full-speed USB audio device plays cleanly through the Apple Keyboard Hub or directly over USB-A with the mouse receiver connected |
 | Storage and USB | NVMe and USB peripherals |
 | S4 hibernate | Sleep and resume verified |
 
