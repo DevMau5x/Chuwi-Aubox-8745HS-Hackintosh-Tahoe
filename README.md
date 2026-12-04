@@ -10,6 +10,13 @@ OpenCore configuration for the **Chuwi AuBox Ryzen 7 8745HS** with Radeon 780M g
 
 Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer to **8 GB**, generate your own `MacPro7,1` SMBIOS values, and use **full-size DisplayPort** for 4K at 60 Hz.
 
+The GitHub EFI is ready for installation over Ethernet after you set SMBIOS.
+To reproduce the stock Realtek Wi-Fi configuration from the tested SSD, run
+`python3 scripts/install-francium-wifi.py EFI/OC` before copying the EFI to the
+USB. The script downloads the pinned Wi-Fi bundles, verifies their checksums,
+and enables the tested OpenCore entries. Radeon 780M acceleration and ARZOPA
+refresh control require the macOS-side installation steps below.
+
 ## What works
 
 | Feature | Status |
@@ -44,7 +51,7 @@ activation after restart still needs a live test.
 
 The app requires the experimental second framebuffer and a working AuBox USB-C runtime.
 `EFI/OC/config.plist` supplies the framebuffer's `phxfb-usbc-test` flag from OpenCore's
-`NVRAM/Add` block, so it is armed on every boot instead of one. To add the same key to an
+`NVRAM/Add` block, so it is armed on every boot. To add the same key to an
 already-installed EFI, run
 [`scripts/install-usbc-framebuffer-arming.sh`](scripts/install-usbc-framebuffer-arming.sh)
 with `sudo`; it changes only that key and backs the config up first. The flag only publishes

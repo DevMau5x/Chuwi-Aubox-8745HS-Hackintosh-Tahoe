@@ -1,6 +1,6 @@
 # Install guide — Chuwi AuBox 8745HS, macOS Tahoe 26
 
-Start-to-finish. Assumes a USB stick (≥16 GB) and a monitor on the **full-size DisplayPort**.
+Assumes a USB stick, wired Ethernet and a monitor on the **full-size DisplayPort**.
 
 ## 0. BIOS
 - UMA Frame Buffer Size = **8G** (required).
@@ -11,6 +11,10 @@ Start-to-finish. Assumes a USB stick (≥16 GB) and a monitor on the **full-size
 - On a Mac (or this machine once running), create a Tahoe installer:
   `sudo /Applications/Install\ macOS\ Tahoe.app/Contents/Resources/createinstallmedia --volume /Volumes/MyUSB`
 - Mount the USB ESP and copy this repo's `EFI/` onto it (so the USB has `EFI/EFI/BOOT` + `EFI/EFI/OC`).
+- For online Recovery, use a FAT32 volume with `com.apple.recovery.boot` at its
+  root. Put the Tahoe `BaseSystem.dmg` and matching `BaseSystem.chunklist` in
+  that directory and the prepared `EFI` folder next to it. Boot via
+  `EFI/BOOT/BOOTx64.efi` and use wired Ethernet for installation.
 
 ## 2. SMBIOS (required)
 The shipped `config.plist` has placeholders. Generate a **MacPro7,1** set with
@@ -18,6 +22,19 @@ The shipped `config.plist` has placeholders. Generate a **MacPro7,1** set with
 - `PlatformInfo/Generic/SystemSerialNumber`, `MLB`, `SystemUUID`
 - `ROM` = your ethernet MAC (hex, no separators)
 Keep `SystemProductName = MacPro7,1`. Validate: `plutil -lint EFI/OC/config.plist`.
+
+The checked-in EFI uses Ethernet for installation. To enable the tested stock
+RTL8852BE Wi-Fi setup, run the following from the repository root on macOS and
+copy the resulting EFI to the USB:
+
+```bash
+python3 scripts/install-francium-wifi.py EFI/OC
+```
+
+The script fetches and verifies the OpenCore Legacy Patcher Wi-Fi bundles and
+FranciumOS AirPort_RTW89 0.7.1, then applies the Tahoe scan compatibility patch
+to the local copy. It enables the boot entries in dependency order. See
+[Wi-Fi details](WIFI-SUMMARY.md).
 
 ## 3. Install macOS
 - Boot the USB (OpenCore picker) → install macOS to the internal disk (APFS).
@@ -34,9 +51,9 @@ sudo mkdir -p /Users/Shared/gpu
 sudo cp -R scripts/* /Users/Shared/gpu/           # bring-up, phxctl, fw, kinst, ...
 sudo BK=/Users/Shared/gpu/backup /Users/Shared/gpu/kinst.sh
 
-# Metal plugin: download PhxGPU from the nullarc v0.4.0 release (too large to bundle here)
+# Metal plugin: download PhxGPU from the nullarc v0.4.0 release
 #   https://github.com/luuumi-dev/nullarc/releases/download/v0.4.0-alpha/nullarc-0.4.0-alpha.zip
-#   unzip; use its PhxGPU/ (NVMTLDriver.bundle + nvmtl). ABI matches the shipped PhxAccel.
+#   unzip; use its PhxGPU/ (NVMTLDriver.bundle + nvmtl).
 H=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU
 sudo mkdir -p "$H"
 sudo ditto /path/to/nullarc-0.4.0-alpha/PhxGPU/NVMTLDriver.bundle "$H/NVMTLDriver.bundle"
@@ -50,10 +67,17 @@ sudo cp scripts/nvrm610.conf /Library/GPUBundles/nvmtl/nvrm610.conf
 # helper scripts + daemons
 sudo install -m755 scripts/phxdisplay.sh scripts/vtdec-guard.sh scripts/gpuclk.sh /usr/local/bin/
 sudo mkdir -p /usr/local/libexec
-sudo install -m755 scripts/gpucg.sh scripts/phxwake.sh scripts/phxwaked /usr/local/libexec/
+sudo install -m755 scripts/gpucg.sh scripts/phxdisplaywake.sh scripts/phxwake.sh scripts/phxwaked /usr/local/libexec/
 for p in LaunchDaemons/*.plist; do sudo install -m644 "$p" /Library/LaunchDaemons/; sudo launchctl load -w "/Library/LaunchDaemons/$(basename $p)"; done
 ```
-Reboot. The GPU bring-up runs at boot; check `/var/log/phxboot.log` ends with `done`.
+Create the M2 arming marker with `sudo touch /Users/Shared/gpu/phxboot-m2`, then
+reboot. Wait for `done` and `PhxAMDFB armed for the next boot` in
+`/var/log/phxboot.log`. If this was a fresh install and the desktop is still
+using the firmware framebuffer, restart again after PhxBoot arms it. Keep
+`phxfb-boot` out of OpenCore's NVRAM Add list so the failure fallback can clear it.
+
+The tested SSD also uses a locally rebuilt Metal plugin and a patched RADV
+library. See [the RADV build notes](RADV-FIX.md) for the latter.
 
 ## 5. Display / 4K
 - Use the **full-size DisplayPort**. OpenCore `UEFI/Output/Resolution=Max` lets the GOP light 4K@60.
@@ -63,7 +87,8 @@ Reboot. The GPU bring-up runs at boot; check `/var/log/phxboot.log` ends with `d
   See [display notes](NOTES.md#display-dp-vs-hdmi-vs-usb-c).
 
 ## 6. WiFi / audio / sleep
-- WiFi: AirportRTW is in the EFI; join a network. For reliability consider an Intel AX210 swap.
+- Wi-Fi: with the stock RTL8852BE setup enabled in step 2, join a WPA2-Personal
+  network and verify that both `com.rtw89` kexts report 0.7.1.
 - Audio: `alcid=21` is set; built-in jack works. Full-speed USB DACs loop (see NOTES).
 - Sleep (S4): `sudo pmset -a hibernatemode 25 standby 0 autopoweroff 0 powernap 0`.
   **For stable video, never power-cycle the display:** `sudo pmset -a displaysleep 0 disablesleep 1`

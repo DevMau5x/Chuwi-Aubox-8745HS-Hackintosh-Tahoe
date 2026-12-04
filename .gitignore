@@ -2,3 +2,8 @@
 *.panic
 *.ips
 opencore-*.txt
+/docs/TAHOE-REINSTALL.md
+/EFI/OC/config.plist.pre-francium-wifi
+/EFI/OC/Kexts/AirPort_RTW89.kext/
+/EFI/OC/Kexts/IO80211FamilyLegacy.kext/
+/EFI/OC/Kexts/IOSkywalkFamily.kext/

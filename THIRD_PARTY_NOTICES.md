@@ -10,6 +10,7 @@ This snapshot bundles third-party binaries for reproducibility. All rights remai
 | HDMI main-head EDID / backlight / VRAM-pool fixes | pcdgck/gem12-tahoe-hackintosh | MIT (docs/config) |
 | vbl-timing / dbuf patch | izerok/k8-tahoe-hackintosh | per repo |
 | AirportRTW (RTL8852BE) | souissiak1-maker/AirportRTW | per repo (itlwm-derived, GPL-2.0 portions) |
+| AirPort_RTW89 0.7.1 (optional download) | FranciumOS-org/AirPort_RTW89 | GPL-2.0, with upstream component and firmware notices |
 | SimpleHDA | laobamac/SimpleHDA | per repo |
 | AMDRyzenCPUPowerManagement | trulyspinach/SMCAMDProcessor | GPL-3.0 |
 | USBToolBox / UTBDefault | USBToolBox | per repo |
