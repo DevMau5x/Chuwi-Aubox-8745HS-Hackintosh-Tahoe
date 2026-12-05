@@ -8,7 +8,6 @@ r() { "$phxctl" regs "$1" | awk 'NF == 2 {print $2}'; }
 attempted=0
 while :; do
     sleep 3
-    ./desktop-usbc.sh --check-ready >/dev/null 2>&1 || continue
     state=$(./fb1cfg show 2>/dev/null) || continue
     hpd=$(r 0x53ec) || continue
     [[ $hpd =~ ^0x[0-9a-fA-F]+$ ]] || continue
@@ -20,7 +19,14 @@ while :; do
     dp=$(r 0x5672) || continue
     usb=$(r 0x5872) || continue
     [[ $dp =~ ^0x[0-9a-fA-F]+$ && $usb =~ ^0x[0-9a-fA-F]+$ ]] || continue
+    if (( (dp & 1) == 0 && (usb & 1) != 0 )); then
+        ./usb-c-primary.sh --check-ready >/dev/null 2>&1 || continue
+        attempted=1
+        ./usb-c-primary.sh --startup || echo 'USB-C-only automatic activation exited. See /var/log/aubox-usbc-primary.log.'
+        continue
+    fi
     (( (dp & 1) != 0 && (usb & 1) == 0 )) || continue
+    ./desktop-usbc.sh --check-ready >/dev/null 2>&1 || continue
     # Match the validated EDID vendor/product before using the stored timings.
     identity=
     for delay in 1 2 3; do

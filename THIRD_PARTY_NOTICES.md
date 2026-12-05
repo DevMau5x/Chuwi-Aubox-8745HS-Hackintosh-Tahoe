@@ -4,7 +4,7 @@ This snapshot bundles third-party binaries for reproducibility. All rights remai
 
 | Component | Author / source | License |
 |---|---|---|
-| OpenCore, Lilu, VirtualSMC, AppleALC, NVMeFix, RestrictEvents, WhateverGreen deps | Acidanthera | BSD-3-Clause |
+| OpenCore, Lilu, VirtualSMC, AppleALC, RestrictEvents, WhateverGreen deps | Acidanthera | BSD-3-Clause |
 | nullarc (PhxBringup/PhxAccel/NVMTL, Mesa RADV nvmtl) | luuumi-dev/nullarc | PolyForm-Noncommercial-1.0.0 (see nullarc LICENSES) |
 | hibernate-resume branch, WujieSleepPolicy, phxwake origin | QiRanChenk/nullarc / MECHREVO-WUJIE15XA | per repo |
 | HDMI main-head EDID / backlight / VRAM-pool fixes | pcdgck/gem12-tahoe-hackintosh | MIT (docs/config) |
@@ -20,5 +20,9 @@ This snapshot bundles third-party binaries for reproducibility. All rights remai
 | AMFIPass | dhinakg/AMFIPass | per repo |
 | GPU firmware (gc_11_0_1, psp_13_0_4, sdma_6_0_1, dcn_3_1_4_dmcub) | linux-firmware (AMD) | AMD linux-firmware license |
 
-The merged PhxAccel/PhxBringup in this repo combine the above patches; see docs/NOTES.md for provenance.
+The merged PhxAccel and PhxBringup in this repo combine the above patches.
+See [the hardware notes](docs/NOTES.md) for provenance. The
+[AuBox framebuffer patch](patches/phxaccel-aubox-display.patch) applies to the
+reference PhxAccel source at commit `1870c02` and is distributed under the
+same PhxAccel license.
 No Apple copyrighted material is included.

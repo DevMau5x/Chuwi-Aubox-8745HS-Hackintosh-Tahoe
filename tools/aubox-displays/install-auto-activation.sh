@@ -13,9 +13,10 @@ stage=$(mktemp -d '/Library/Application Support/.aubox-runtime.XXXXXX')
 job=$(mktemp '/Library/LaunchDaemons/.aubox-job.XXXXXX')
 trap 'rm -rf "$stage"; rm -f "$job"' EXIT
 install -d -m 755 "$stage/plans"
-for file in auto-activate.sh desktop-usbc.sh menu-switch.sh; do
+for file in auto-activate.sh desktop-usbc.sh menu-switch.sh usb-c-primary.sh; do
     /usr/bin/install -o root -g wheel -m 755 "$source_dir/$file" "$stage/$file"
 done
+/usr/bin/install -o root -g wheel -m 644 "$source_dir/display-topology.py" "$stage/display-topology.py"
 for file in aux-probe dmubboot fb1cfg; do
     /usr/bin/install -o root -g wheel -m 755 "$runtime/$file" "$stage/$file"
 done

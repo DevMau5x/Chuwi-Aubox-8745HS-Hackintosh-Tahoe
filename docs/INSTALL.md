@@ -65,7 +65,9 @@ On the installed desktop, identify the new internal EFI system partition with
 and test booting the SSD directly. Keep the recovery USB available.
 
 OpenCore reapplies the configured `boot-args`, `csr-active-config` and
-`phxfb-usbc-test`. The latter is consumed when PhxAccel publishes the second
+`phxfb-usbc-test`. The reference EFI enables `PhxXhciKick.kext` with
+`phxkick=10000`, omits NVMeFix for the WD Blue SN580, and keeps
+`UEFI/Output/Resolution=Max` for 4K DisplayPort. The latter is consumed when PhxAccel publishes the second
 framebuffer, so it can be absent while macOS is running. Leave `phxfb-boot` out
 of OpenCore's `NVRAM/Add`. PhxBoot manages that temporary flag. A normal SSD
 swap needs no NVRAM reset or replay.
@@ -138,10 +140,10 @@ framebuffer, restart once more after PhxBoot arms it. Verify Metal and a primary
 3840×2160 desktop at 60 Hz. In System Settings → Displays, select
 the 1920×1080 HiDPI UI to match the reference scaling.
 
-## 4. Add the ARZOPA extended display
+## 4. Set up the ARZOPA USB-C display
 
-This setup uses the tested AuBox USB-C port and ARZOPA EDID, with full-size
-DisplayPort as the primary output. Install the Intel-compatible Command Line
+This setup uses the tested AuBox USB-C port and ARZOPA EDID. It supports
+USB-C-only startup and extended desktop with full-size DisplayPort. Install the Intel-compatible Command Line
 Tools if `/usr/bin/python3 --version` or `xcrun --find swiftc` fails.
 
 The installer needs the validated runtime directory containing `aux-probe`,
@@ -149,7 +151,10 @@ The installer needs the validated runtime directory containing `aux-probe`,
 timing directory must contain `hdmimode.py` and the matching `plan_*.txt` files.
 The restore archive has those directories under
 `Library/Application Support/AuBox Displays` and its `plans` subdirectory.
-For a new board, use that board's VBIOS dump. See
+For a new board, use that board's VBIOS dump. The USB-C-only path is validated
+on the reference AuBox and ARZOPA. It verifies the reference firmware and
+VBIOS checksums before initializing DAL. Other VBIOS revisions need separate
+validation. See
 [`dump-vbios.sh`](../scripts/dump-vbios.sh) and the
 [display test notes](NOTES.md#display-dp-vs-hdmi-vs-usb-c).
 
@@ -160,9 +165,13 @@ sudo install -o root -g wheel -m 600 "$vbios" /Users/Shared/gpu/vbios.bin
 sudo tools/aubox-displays/install-auto-activation.sh "$runtime_source" "$runtime_source/plans"
 ```
 
-Connect and power the ARZOPA after PhxBoot has finished. The daemon checks the
-display identity and tries **1080p144**, then **1080p60**. Build and install the
-menu app as your logged-in user for refresh-rate switching after login.
+With only the ARZOPA connected at boot, the daemon waits for WindowServer to
+draw frames, then activates **1080p144** and hides the firmware framebuffer.
+The reference system reached the new mode about 25 seconds after cold boot.
+With both monitors connected, the daemon waits for PhxBoot, checks the
+ARZOPA’s EDID, and tries **1080p144**, then **1080p60**. Build and install the
+menu app as your logged-in user for refresh-rate switching in the dual-display
+setup.
 
 ```bash
 runtime='/Library/Application Support/AuBox Displays'
@@ -172,9 +181,20 @@ sudo "$runtime/fb1cfg" show
 ```
 
 In System Settings → Displays, arrange the ARZOPA as an extended display.
-If it stays dark, check `/var/log/aubox-usbc-video.log` and verify the port and
-cable. If USB-C is your only monitor, the separate single-display configuration
-tested at 1080p60 uses `UEFI/Output/Resolution=1920x1080`.
+If it stays dark, verify the port and cable, then check
+`/var/log/aubox-usbc-video.log` and `/var/log/aubox-usbc-primary.log`.
+To use both monitors, attach DisplayPort before boot. Plugging in DisplayPort
+after a USB-C-only boot still requires a restart to initialize its video link.
+
+For an existing validated runtime, back up its startup scripts, install
+the updated PhxAccel using section 3, then update the USB-C helpers from the
+repository root and reboot.
+
+```bash
+runtime='/Library/Application Support/AuBox Displays'
+sudo install -o root -g wheel -m 755 tools/aubox-displays/auto-activate.sh tools/aubox-displays/usb-c-primary.sh "$runtime/"
+sudo install -o root -g wheel -m 644 tools/aubox-displays/display-topology.py "$runtime/"
+```
 
 ## 5. Restore audio, Wi-Fi and power settings
 
@@ -190,7 +210,7 @@ tested at 1080p60 uses `UEFI/Output/Resolution=1920x1080`.
   displays are stable. Repeated display power cycling can crash WindowServer.
 
   ```bash
-  sudo pmset -a hibernatemode 25 powernap 0 displaysleep 0 disablesleep 0 sleep 10 disksleep 10
+  sudo pmset -a hibernatemode 25 standby 0 autopoweroff 0 powernap 0 displaysleep 0 disablesleep 0 sleep 10 disksleep 10
   pmset -g custom
   ```
 
@@ -202,6 +222,7 @@ system_profiler SPDisplaysDataType SPAudioDataType
 ioreg -rc PhxAMDFB -d1 | grep -E 'PhxFBHead|PhxFBOnline|PhxFBRefreshMilliHz'
 kmutil showloaded | grep -E 'PhxAccel|PhxBringup|com\.rtw89'
 tail -40 /var/log/phxboot.log
+tail -10 /var/log/aubox-usbc-primary.log
 ```
 
 Look for Radeon 780M Metal, DisplayPort at 4K60, ARZOPA at 1080p144, continuous

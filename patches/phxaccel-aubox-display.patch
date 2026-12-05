@@ -1,0 +1,298 @@
+diff --git a/src/phxaccel/accel/phxfb.cpp b/src/phxaccel/accel/phxfb.cpp
+index 3904668..f87fbba 100644
+--- a/src/phxaccel/accel/phxfb.cpp
++++ b/src/phxaccel/accel/phxfb.cpp
+@@ -154,6 +154,53 @@ class PhxAMDFB : public IOFramebuffer {
+     Irq fVbl[4], fConnect;   // IOFramebuffer itself and, when it asks, IOAccelDisplayPipe each register a VBL handler
+     unsigned fHead = 0;                // 0 = the panel, 1 = the HDMI port
+     PhxAMDFB *fSecond = nullptr;       // head 0 keeps the head it created
++    bool fFirmwareDp = false;
++    bool fFirmwareUsbC = false;
++    bool fPrimaryConnected = true;
++    unsigned fDpMisses = 0;
++    thread_call_t fDpMonitor = nullptr;
++    static constexpr uint32_t kDpHpd = 0x53dc, kUsbCHpd = 0x53ec;
++    static constexpr uint32_t kHpdSense = 0x02;
++
++    bool connected() const {
++        return fHead ? fOnline : __atomic_load_n(&fPrimaryConnected, __ATOMIC_ACQUIRE);
++    }
++
++    void signalConnectionChange() {
++        const auto proc = __atomic_load_n(&fConnect.proc, __ATOMIC_ACQUIRE);
++        if (proc) proc(fConnect.target, fConnect.ref);
++    }
++
++    void scheduleDpMonitor() {
++        uint64_t deadline;
++        clock_interval_to_deadline(150, kMillisecondScale, &deadline);
++        thread_call_enter_delayed(fDpMonitor, deadline);
++    }
++
++    static void pollPrimaryConnection(thread_call_param_t owner, thread_call_param_t) {
++        auto *fb = static_cast<PhxAMDFB *>(owner);
++        if (fb->fStopping) return;
++        // Leave the firmware output available unless there is a second
++        // live framebuffer with a physically connected USB-C sink.
++        const bool anotherScreen = fb->fSecond && fb->fSecond->connected() &&
++                                   (fb->mmio(kUsbCHpd) & kHpdSense);
++        const bool dpConnected = (fb->mmio(kDpHpd) & kHpdSense) != 0;
++        if (!anotherScreen || (fb->fFirmwareDp && dpConnected)) {
++            fb->fDpMisses = 0;
++        } else if (fb->fDpMisses < 3) {
++            ++fb->fDpMisses;
++        }
++        const bool online = fb->fDpMisses < 3;
++        if (online != fb->connected()) {
++            __atomic_store_n(&fb->fPrimaryConnected, online, __ATOMIC_RELEASE);
++            fb->setProperty("PhxFBOnline", online ? kOSBooleanTrue : kOSBooleanFalse);
++            PFBLOG("%s %s", fb->fFirmwareUsbC ? "USB-C firmware framebuffer" : "full-size DisplayPort",
++                   online ? "online" : "disconnected");
++            fb->signalConnectionChange();
++        }
++        if (!fb->fStopping) fb->scheduleDpMonitor();
++    }
++
+     volatile bool fOnline = true, fVblRun = false;
+     IODisplayModeID fModeID = 1;       // a new one for every mode head 1 is given
+     PhxFB1Config fCfg = {};
+@@ -345,6 +392,7 @@ class PhxAMDFB : public IOFramebuffer {
+         }
+     }
+     bool startSecond(IOService *provider);
++    bool tryUsbCPrimaryMode();
+
+     // The firmware lit the panel at its native refresh, which the VBL timer and the mode must report: they said 60 Hz while
+     // the panel scanned at 120 (OTG frame counter: 392 frames in 3.28 s), and WindowServer composited at 60 fps (2026-10-20).
+@@ -403,7 +451,7 @@ public:
+         publishMode();
+         PFBLOG("head 1: %s (%ux%u pitch %u, %u mHz, mode id %d, EDID %u bytes)", fOnline ? "online" : "offline", fWidth, fHeight,
+                fRowBytes / 4, fRefreshMilliHz, (int)fModeID, fCfg.edidLen);
+-        if (fConnect.proc) fConnect.proc(fConnect.target, fConnect.ref);
++        signalConnectionChange();
+         return kIOReturnSuccess;
+     }
+     bool hasDDCConnect(IOIndex) override { return fHead && fOnline && fCfg.edidLen >= 128; }
+@@ -565,10 +613,17 @@ public:
+             PFBLOG("VBL handler refused: all %u taken", (unsigned)(sizeof fVbl / sizeof fVbl[0]));
+             return kIOReturnNoResources;
+         }
+-        if (type == kIOFBConnectInterruptType) { fConnect = { proc, target, ref }; if (iref) *iref = &fConnect; return kIOReturnSuccess; }
++        if (type == kIOFBConnectInterruptType) {
++            fConnect.target = target;
++            fConnect.ref = ref;
++            __atomic_store_n(&fConnect.proc, proc, __ATOMIC_RELEASE);
++            if (iref) *iref = &fConnect;
++            return kIOReturnSuccess;
++        }
+         return kIOReturnUnsupported;
+     }
+     IOReturn unregisterInterrupt(void *iref) override {
++        if (iref == &fConnect) __atomic_store_n(&fConnect.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+         for (Irq &q : fVbl) if (iref == &q) __atomic_store_n(&q.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+         return kIOReturnSuccess;
+     }
+@@ -638,8 +693,8 @@ public:
+         if (attr == kConnectionSupportsHLDDCSense && fHead && idx == 0) return kIOReturnSuccess;   // hasDDCConnect/getDDCBlock
+         if (idx != 0 || !value) return kIOReturnBadArgument;
+         switch (attr) {
+-        case kConnectionEnable: case kConnectionCheckEnable: *value = fHead ? (fOnline ? 1 : 0) : 1; return kIOReturnSuccess;
+-        case kConnectionFlags: *value = fHead ? 0 : kIOConnectionBuiltIn; return kIOReturnSuccess;
++        case kConnectionEnable: case kConnectionCheckEnable: *value = connected() ? 1 : 0; return kIOReturnSuccess;
++        case kConnectionFlags: *value = (fHead || fFirmwareDp || fFirmwareUsbC) ? 0 : kIOConnectionBuiltIn; return kIOReturnSuccess;
+         case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
+         case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
+             *value = 0x00000002; return kIOReturnSuccess;
+@@ -968,6 +1023,143 @@ static bool takeBootArming(const char *variable)
+     return armed && !stuck;
+ }
+
++// One-shot hardware trial for the ARZOPA on OTG0/DIG3. Keep the firmware's
++// linear surface address and stride so the boot console remains backed by
++// the same memory. Publish new geometry only after the hardware settles.
++bool PhxAMDFB::tryUsbCPrimaryMode()
++{
++    if (!takeBootArming("phxfb-usbc-primary-trial")) return false;
++
++    constexpr uint32_t hpd = 0x53ec, dig1 = 0x5672, dig3 = 0x5872;
++    constexpr uint32_t otg0 = 0x5001, otg1 = 0x5081, dpLink = 0x58c8;
++    constexpr uint32_t dpConfig = 0x58cb, stream = 0x58cc;
++    constexpr uint32_t updateLock = 0x504a, frameCount = 0x500c;
++    constexpr uint32_t enable = 1, streamActive = 0x10000;
++    if (!fMmio || fMmio->getLength() < (0x590fu + 1) * 4 ||
++        fWidth < 1920 || fHeight < 1080 || fRowBytes < 1920 * 4 ||
++        (mmio(kHubpTiling) & 0x1f) ||
++        ((mmio(kHubpPitch) & 0x3fff) + 1 != fRowBytes / 4) ||
++        !(mmio(hpd) & 0x10) || (mmio(dig1) & 1) || !(mmio(dig3) & 1) ||
++        !(mmio(otg0) & 1) || (mmio(otg1) & 1) ||
++        (mmio(dpLink) & 0x110) != 0x110 || (mmio(dpConfig) & 3) != 3 ||
++        (mmio(updateLock) & 0x101) ||
++        (mmio(stream) & (enable | streamActive)) != (enable | streamActive)) {
++        PFBLOG("USB-C primary trial skipped: unexpected boot route, link, or scanout");
++        return false;
++    }
++
++    constexpr uint32_t pixelRate = 0x140, dtoPhase = 0x141, dtoModulo = 0x142;
++    constexpr uint32_t dtoEnable = 0x10, dtoActive = 0x80;
++    const uint32_t oldPixelRate = mmio(pixelRate) & ~dtoActive;
++    if ((oldPixelRate & 0x3010) != 0x1010) {
++        PFBLOG("USB-C primary trial skipped: unexpected DTO source");
++        return false;
++    }
++    constexpr uint32_t streamN = 0x58d1, streamM = 0x58d2;
++    constexpr uint64_t linkClockHz = 540000000; // HBR2, verified against DPCD
++    const uint32_t oldPhase = mmio(dtoPhase), oldModulo = mmio(dtoModulo);
++    const uint32_t oldN = mmio(streamN) & 0xffffff, oldM = mmio(streamM) & 0xffffff;
++    const uint64_t streamHz = oldN ? linkClockHz * oldM / oldN : 0;
++    if (oldModulo != 600000000 || !oldPhase ||
++        streamHz < oldPhase * 95ull / 100 || streamHz > oldPhase * 105ull / 100) {
++        PFBLOG("USB-C primary trial skipped: firmware link clock could not be verified");
++        return false;
++    }
++
++    struct Register { uint32_t address, value; };
++    // 340.2 MHz, 2100 x 1125, 144 Hz, four HBR2 lanes. Values correspond
++    // to prepare-primary-timing.py and preserve the firmware scanout pitch.
++    constexpr Register mode[] = {
++        {0x4fea, 2099}, {0x4feb, 0x005c07dc}, {0x4fec, 0x002c0000}, {0x4fed, 0},
++        {0x4fef, 1124}, {0x4ff0, 0}, {0x4ff1, 0}, {0x4ff3, 0}, {0x4ff6, 0x00290461}, {0x4ff7, 0x00050000}, {0x4ff8, 0},
++        {0x590c, 0x08340465}, {0x590d, 0x005c0029}, {0x590e, 0x002c0005},
++        {0x590f, 0x07800438}, {streamN, 0x8000}, {streamM, 0x50a4},
++        {0x3aaa, 0x04380780}, {0x3aa9, 0}, {0x3aae, 0x04380780}, {0x3aad, 0},
++        {0x41d2, 0x04380780}, {0x41d3, 0x04380780},
++    };
++    uint32_t saved[sizeof(mode) / sizeof(mode[0])];
++    for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); ++i)
++        saved[i] = mmio(mode[i].address);
++
++    const uint32_t originalStream = mmio(stream) & ~streamActive;
++    auto waitForStream = [&](bool active) {
++        for (unsigned i = 0; i < 50; ++i) {
++            if (((mmio(stream) & streamActive) != 0) == active) return true;
++            IOSleep(2);
++        }
++        return false;
++    };
++
++    mmioW(stream, originalStream & ~enable);
++    if (!waitForStream(false)) {
++        mmioW(stream, originalStream);
++        PFBLOG("USB-C primary trial skipped: could not blank the stream");
++        return false;
++    }
++
++    auto setDtoEnabled = [&](bool enabled) {
++        mmioW(pixelRate, enabled ? oldPixelRate : oldPixelRate & ~dtoEnable);
++        for (unsigned i = 0; i < 50; ++i) {
++            if (((mmio(pixelRate) & dtoActive) != 0) == enabled) return true;
++            IOSleep(2);
++        }
++        return false;
++    };
++    if (!setDtoEnabled(false)) {
++        setDtoEnabled(true);
++        mmioW(stream, originalStream);
++        PFBLOG("USB-C primary trial skipped: DTO did not disable");
++        return false;
++    }
++    mmioW(dtoPhase, 340200000);
++    const bool clockActive = setDtoEnabled(true);
++    if (clockActive) {
++        mmioW(updateLock, 1);
++        for (const auto &reg : mode) mmioW(reg.address, reg.value);
++        mmioW(updateLock, 0);
++    }
++    mmioW(stream, originalStream);
++    if (clockActive && waitForStream(true)) {
++        const uint32_t before = mmio(frameCount) & 0xffffff;
++        const uint64_t start = mach_absolute_time();
++        IOSleep(250);
++        uint64_t ns;
++        absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++        const uint32_t frames = ((mmio(frameCount) & 0xffffff) - before) & 0xffffff;
++        const uint64_t mhz = ns ? frames * 1000000000000ull / ns : 0;
++        PFBLOG("USB-C primary trial readback: %llu mHz, %u frames, HPD 0x%x, DTO %u/%u, totals %ux%u",
++               mhz, frames, mmio(hpd), mmio(dtoPhase), mmio(dtoModulo),
++               mmio(0x4fea) + 1, mmio(0x4fef) + 1);
++        if ((mmio(hpd) & 0x10) && mhz >= 138000 && mhz <= 150000) {
++            fWidth = 1920;
++            fHeight = 1080;
++            fHTotal = 2100;
++            fVTotal = 1125;
++            fRefreshMilliHz = 144000;
++            fFrameNs = 1000000000000ull / fRefreshMilliHz;
++            PFBLOG("USB-C primary trial: 1920x1080 at 144 Hz");
++            return true;
++        }
++    } else {
++        PFBLOG("USB-C primary trial: clock or stream failed to restart (0x%x, 0x%x)",
++               mmio(pixelRate), mmio(stream));
++    }
++
++    mmioW(stream, originalStream & ~enable);
++    waitForStream(false);
++    setDtoEnabled(false);
++    mmioW(dtoPhase, oldPhase);
++    setDtoEnabled(true);
++    mmioW(updateLock, 1);
++    for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); ++i)
++        mmioW(mode[i].address, saved[i]);
++    mmioW(updateLock, 0);
++    mmioW(stream, originalStream);
++    PFBLOG("USB-C primary trial rolled back; firmware stream %s",
++           waitForStream(true) ? "active" : "not active");
++    return false;
++}
++
+ static PhxAMDFB *gFbSelf[2];
+ static void phxFb1Install();
+
+@@ -1092,13 +1284,20 @@ bool PhxAMDFB::start(IOService *provider)
+     } else {
+         PFBLOG("backlight: PWM at %u of %u", bl, kBlMax);
+     }
+-    measureRefresh();
++    if (!tryUsbCPrimaryMode()) measureRefresh();
++    if (fMmio && fMmio->getLength() >= (0x5872u + 1) * 4) {
++        const bool dig1 = (mmio(0x5672) & 1) != 0, dig3 = (mmio(0x5872) & 1) != 0;
++        fFirmwareDp = dig1 && !dig3 && (mmio(kDpHpd) & kHpdSense);
++        fFirmwareUsbC = dig3 && !dig1 && (mmio(kUsbCHpd) & kHpdSense);
++    }
+     if (!IOFramebuffer::start(provider)) {
+         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
+         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
+     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
+     poolInit();
+-    setProperty("built-in", kOSBooleanTrue);
++    if (!fFirmwareDp && !fFirmwareUsbC) setProperty("built-in", kOSBooleanTrue);
++    if (fFirmwareDp || fFirmwareUsbC)
++        setProperty("PhxFBFirmwareRoute", fFirmwareDp ? "DisplayPort" : "USB-C");
+     setProperty("IOFBGammaWidth", 8ull, 32);
+     setProperty("IOFBGammaCount", 256ull, 32);
+     setProperty("DisplayGammaChannels", 3ull, 32);
+@@ -1132,6 +1331,10 @@ bool PhxAMDFB::start(IOService *provider)
+         } else OSSafeReleaseNULL(s);
+         fSecond = s;
+         if (!s) PFBLOG("head 1 would not start: the panel alone");
++        if (s && (fFirmwareDp || fFirmwareUsbC)) {
++            fDpMonitor = thread_call_allocate(pollPrimaryConnection, this);
++            if (fDpMonitor) scheduleDpMonitor();
++        }
+     }
+     return true;
+ }
+@@ -1175,6 +1378,14 @@ static void phxFb1Install() { if (!gFb1Sysctl) { sysctl_register_oid(&sysctl__de
+ void PhxAMDFB::stop(IOService *provider)
+ {
+     fStopping = true;
++    if (fDpMonitor) {
++        thread_call_cancel(fDpMonitor);
++        while (!thread_call_free(fDpMonitor)) {
++            thread_call_cancel(fDpMonitor);
++            IOSleep(5);
++        }
++        fDpMonitor = nullptr;
++    }
+     if (fSecond) { fSecond->terminate(kIOServiceRequired | kIOServiceSynchronous); OSSafeReleaseNULL(fSecond); }
+     if (fHead) {
+         if (gFbSelf[1] == this) gFbSelf[1] = nullptr;
