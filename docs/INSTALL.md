@@ -66,8 +66,11 @@ and test booting the SSD directly. Keep the recovery USB available.
 
 OpenCore reapplies the configured `boot-args`, `csr-active-config` and
 `phxfb-usbc-test`. The reference EFI enables `PhxXhciKick.kext` with
-`phxkick=10000`, omits NVMeFix for the WD Blue SN580, and keeps
-`UEFI/Output/Resolution=Max` for 4K DisplayPort. The latter is consumed when PhxAccel publishes the second
+`phxkick=10000` and keeps `UEFI/Output/Resolution=Max` for 4K DisplayPort.
+The reference SSD is a **WD Blue SN580 1 TB** and was tested without NVMeFix.
+For a different NVMe SSD, copy [NVMeFix](https://github.com/acidanthera/NVMeFix)
+to `EFI/OC/Kexts` and enable it under `Kernel → Add` after Lilu before
+copying the EFI to the SSD. The latter is consumed when PhxAccel publishes the second
 framebuffer, so it can be absent while macOS is running. Leave `phxfb-boot` out
 of OpenCore's `NVRAM/Add`. PhxBoot manages that temporary flag. A normal SSD
 swap needs no NVRAM reset or replay.
