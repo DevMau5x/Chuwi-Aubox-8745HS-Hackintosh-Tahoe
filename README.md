@@ -74,6 +74,34 @@ you want the app to start at login. The refresh controls require administrator
 authentication. The automatic startup service runs after installation without
 asking for a password.
 
+## Video memory boot arguments
+
+The reference BIOS reserves **8 GiB UMA**. The optional settings below change
+driver allocation limits in MiB. The BIOS reservation is configured separately.
+Add only the arguments you need to OpenCore’s `NVRAM → Add` entry for
+`7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args`, then reboot. Install the
+updated EFI PhxBringup and macOS-side PhxAccel together.
+
+| Argument example | What it controls | Default | Accepted values |
+| --- | --- | ---: | ---: |
+| `phxradvvram=4096` | RADV high-memory budget per client. The 256 MiB CPU-visible aperture is separate | 6144 MiB | 512–6144 MiB |
+| `phxradvgtt=4096` | RADV GPU-accessible system-memory budget per client | 6144 MiB | 512–6144 MiB |
+| `phxmetalvram=3072` | PhxAccel surface-allocation budget | 3840 MiB | 512–3840 MiB |
+
+Omitted and out-of-range values use the defaults. The default configuration
+and `phxradvvram=4096` were boot-tested with Metal and USB-C 1080p144.
+Non-default GTT and PhxAccel surface limits still need hardware testing.
+A lower budget can cause graphics allocations to fail under load.
+
+Check the effective values after boot.
+
+```bash
+ioreg -l -w0 | grep -E 'phx-radv-(hi|gtt)-mib|PhxFBMetalVramCapMiB'
+system_profiler SPDisplaysDataType
+```
+
+[GPU memory source patch](patches/phx-gpu-memory-budgets.patch)
+
 ## Documentation
 
 - [Installation](docs/INSTALL.md)

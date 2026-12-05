@@ -1,0 +1,147 @@
+--- a/src/phxaccel/accel/phxfb.cpp
++++ b/src/phxaccel/accel/phxfb.cpp
+@@ -222,7 +222,9 @@
+     // PhxBringup -- so VRAM here is physically contiguous system memory (the 780M has no other kind) and a GPU address
+     // is a number from a private range that never enters a page table. Without them every surface_flush WindowServer
+     // makes failed ("failed to alloc GART space"), 30 times a second, and no frame reached the panel (2026-10-20).
+-    static constexpr uint64_t kVaBase = 0x100000000000ull, kVaSize = 1ull << 40, kVramCap = 3840ull << 20;
++    static constexpr uint64_t kVaBase = 0x100000000000ull, kVaSize = 1ull << 40;
++    static constexpr uint32_t kDefaultVramMiB = 3840;
++    uint64_t fVramCap = static_cast<uint64_t>(kDefaultVramMiB) << 20;
+     IORangeAllocator *fVa = nullptr;
+     volatile SInt64 fVramBytes = 0;
+     volatile SInt32 fHandles = 0;
+@@ -239,6 +241,7 @@
+
+     void poolInit() {
+         for (uint64_t bytes : kPoolTry) {
++            if (bytes > fVramCap) continue;
+             IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+                 kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
+             if (b && b->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b);
+@@ -271,9 +274,9 @@
+     IOReturn vramAlloc(NVRMVramRequest *r) {
+         if (!r || r->version != NVRM_VRAM_ABI_VERSION || !r->size) return kIOReturnBadArgument;
+         const uint64_t bytes = round_page_64(r->size);
+-        if ((uint64_t)OSAddAtomic64((SInt64)bytes, &fVramBytes) + bytes > kVramCap) {
++        if ((uint64_t)OSAddAtomic64((SInt64)bytes, &fVramBytes) + bytes > fVramCap) {
+             OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
+-            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes refused, %lld already out (cap %llu)", bytes, fVramBytes, kVramCap);
++            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes refused, %lld already out (cap %llu)", bytes, fVramBytes, fVramCap);
+             return kIOReturnNoMemory;
+         }
+         if (poolAlloc(r, bytes)) {
+@@ -1294,6 +1297,15 @@
+         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
+         OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
+     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
++    uint32_t vramMiB = 0;
++    if (PE_parse_boot_argn("phxmetalvram", &vramMiB, sizeof(vramMiB))) {
++        if (vramMiB >= 512 && vramMiB <= kDefaultVramMiB) {
++            fVramCap = static_cast<uint64_t>(vramMiB) << 20;
++        } else {
++            PFBLOG("phxmetalvram=%u outside 512..%u MiB; keeping the default", vramMiB, kDefaultVramMiB);
++        }
++    }
++    setProperty("PhxFBMetalVramCapMiB", fVramCap >> 20, 32);
+     poolInit();
+     if (!fFirmwareDp && !fFirmwareUsbC) setProperty("built-in", kOSBooleanTrue);
+     if (fFirmwareDp || fFirmwareUsbC)
+--- a/src/phxbringup/PhxBringup.cpp
++++ b/src/phxbringup/PhxBringup.cpp
+@@ -90,16 +90,31 @@
+
+ // Pools reported to RADV. E1 backs every BO with system memory, so these are budgets, not hardware:
+ // BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
+-// kHiTotal + kGttCap: 3 GiB + 3 GiB reached the abort at cycle 12 with both pools 96-99% full
++// gHiTotal + gGttCap: 3 GiB + 3 GiB reached the abort at cycle 12 with both pools 96-99% full
+ // (3293 MB VRAM + 2936 MB GTT), so the budgets were still the binding constraint. Now 6 + 6 GiB on a
+ // 32 GiB machine, to see whether occupancy plateaus (a bounded SurfacePool working set) or keeps
+ // climbing ~570 MB per display cycle (a leak). kPtChunks must cover the sum - see VmCtx below.
+ static constexpr uint64_t kVisTotal = 256ull << 20;
+-static constexpr uint64_t kHiTotal = 6144ull << 20;
++static constexpr uint32_t kDefaultHiMiB = 6144;
++static uint64_t gHiTotal = static_cast<uint64_t>(kDefaultHiMiB) << 20;
+ // WindowServer's full-screen capture surfaces survive display power cycles and fill both pools;
+ // with a 512 MB cap the GTT fallback was refused too, and the capture texture allocation failed.
+ // GTT is wired system memory mapped page by page, so the cap is a policy limit, not a hardware one.
+-static constexpr uint64_t kGttCap = 6144ull << 20;
++static constexpr uint32_t kDefaultGttMiB = 6144;
++static uint64_t gGttCap = static_cast<uint64_t>(kDefaultGttMiB) << 20;
++
++static uint64_t readBudget(const char *arg, uint32_t defaultMiB)
++{
++    uint32_t mib = 0;
++    if (!PE_parse_boot_argn(arg, &mib, sizeof(mib))) return static_cast<uint64_t>(defaultMiB) << 20;
++    // Keep this first version within the working memory and page-table limits.
++    if (mib < 512 || mib > defaultMiB) {
++        IOLog("PhxBringup: %s=%u outside 512..%u MiB; keeping the default\n", arg, mib, defaultMiB);
++        mib = defaultMiB;
++    }
++    return static_cast<uint64_t>(mib) << 20;
++}
++
+ static constexpr uint64_t kGttMaxBo = 512ull << 20;
+ static constexpr uint64_t kHostCap = 4096ull << 20, kHostMaxBo = 1024ull << 20;   // host imports, per client
+ static constexpr uint64_t kVaMask = (1ull << 48) - 1;
+@@ -217,7 +232,7 @@
+     // mappable memory per VM context (~2 GiB at 64 chunks). Raising the GTT cap did not raise this,
+     // and WindowServer's capture surfaces then failed to MAP with both memory heaps still roomy.
+     // Chunks are lazily allocated 64 KiB contiguous buffers, so 512 chunks cost at most 32 MiB per context.
+-    // 512 * 16 * 2 MiB = 16 GiB, which covers the sum of every pool cap (kHiTotal 6 + kGttCap 6 +
++    // 512 * 16 * 2 MiB = 16 GiB, which covers the sum of every pool cap (gHiTotal 6 + gGttCap 6 +
+     // kHostCap 4). Keep this >= that sum whenever a pool cap is raised, or mappings fail first.
+     static constexpr uint32_t kPtChunkBytes = 64u << 10, kPtChunkPages = kPtChunkBytes / 4096, kPtChunks = 512;
+     struct VmCtx {
+@@ -395,6 +410,10 @@
+         setProperty("phx-hdp-flush-dword", hdpFlushDword, 32);
+     }
+     setProperty("phx-build", PHX_KEXT_BUILD, 32);
++    gHiTotal = readBudget("phxradvvram", kDefaultHiMiB);
++    gGttCap = readBudget("phxradvgtt", kDefaultGttMiB);
++    setProperty("phx-radv-hi-mib", gHiTotal >> 20, 32);
++    setProperty("phx-radv-gtt-mib", gGttCap >> 20, 32);
+     setProperty("phx-stage", "E3");
+     setProperty("phx-debug", debug);
+     setProperty("phx-fb-aper-phys", fbAperPhys, 64);
+@@ -1613,9 +1632,9 @@
+     inf.max_ibs = PHXN_MAX_IBS;
+     inf.vram_vis_total = kVisTotal;
+     inf.vram_vis_free = kVisTotal - visUsed;
+-    inf.vram_hi_total = kHiTotal;
+-    inf.vram_hi_free = kHiTotal - hiUsed;
+-    inf.gtt_cap = kGttCap;
++    inf.vram_hi_total = gHiTotal;
++    inf.vram_hi_free = gHiTotal - hiUsed;
++    inf.gtt_cap = gGttCap;
+     inf.gtt_used = gttUsed;
+     inf.gtt_max_bo = kGttMaxBo;
+     inf.seq_emitted = emitted;
+@@ -1686,7 +1705,7 @@
+             bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
+             pool = &visUsed;
+         } else if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
+-                   hiUsed + size <= kHiTotal) {
++                   hiUsed + size <= gHiTotal) {
+             domain = 4;
+             bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+             pool = &hiUsed;
+@@ -1694,15 +1713,15 @@
+             static unsigned said; if (said++ < 24)
+                 IOLog("PhxBringup: BO refuse VRAM %llu MB: vis %llu/%llu MB, hi %llu/%llu MB, flags 0x%llx\n",
+                       (unsigned long long)(size >> 20), (unsigned long long)(visUsed >> 20), (unsigned long long)(kVisTotal >> 20),
+-                      (unsigned long long)(hiUsed >> 20), (unsigned long long)(kHiTotal >> 20), (unsigned long long)f);
++                      (unsigned long long)(hiUsed >> 20), (unsigned long long)(gHiTotal >> 20), (unsigned long long)f);
+             return kIOReturnNoMemory;
+         }
+     } else {
+-        if (size > kGttMaxBo || gttUsed + size > kGttCap) {
++        if (size > kGttMaxBo || gttUsed + size > gGttCap) {
+             static unsigned said; if (said++ < 24)
+                 IOLog("PhxBringup: BO refuse GTT %llu MB: gtt %llu/%llu MB, maxBo %llu MB\n",
+                       (unsigned long long)(size >> 20), (unsigned long long)(gttUsed >> 20),
+-                      (unsigned long long)(kGttCap >> 20), (unsigned long long)(kGttMaxBo >> 20));
++                      (unsigned long long)(gGttCap >> 20), (unsigned long long)(kGttMaxBo >> 20));
+             return kIOReturnNoMemory;
+         }
+         domain = 2;
