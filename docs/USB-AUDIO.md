@@ -1,6 +1,6 @@
 # USB audio on the Chuwi AuBox 8745HS
 
-Status: **The tested USB audio device plays cleanly through the keyboard hub or directly over USB-A with the mouse receiver connected.**
+**Current status.** The ring 2 work-loop change restored clean D3V playback on direct USB-C and USB-A with an adapter on Tahoe build `25G342`. See §15. The earlier unmodified direct-port runs produced distortion or repeated restarts.
 With the earlier direct USB-C connection, the USB audio device stream restarted about every **200 ms**. A live
 USB → analog → USB comparison reproduced **35 watchdog-driven restart requests per USB run**
 and **zero on analog** (§2). This explains why video pauses when routed to the USB audio device. The prior
@@ -9,7 +9,7 @@ drivers, including full-speed isochronous scheduling or completion handling. The
 point is still open (§3). Through the keyboard hub, the first stream stayed up for **62.5 s
 with zero watchdog restart requests** (§10). The analog jack also works.
 
-Investigated 2026-12-03 → 2026-12-04. The USB audio device itself is confirmed good on another machine.
+Investigated December 3–6, 2026. The USB audio device itself is confirmed good on another machine.
 
 ---
 
@@ -129,7 +129,7 @@ as `kUSBHostMessageInterfaceAlternateSetting`, an interface-setting notification
 |---|---|
 | `usbaudio_useKEXT=1` (in-kernel driver) | **Tested. Still loops.** 0 watchdog trips only because the kext has no such watchdog; audio unchanged |
 | `wujiexhci=0` (native MSI) | **Destabilises the machine.** Booted 23:37 and 23:48; GPU bring-up hung and latched itself off. No audio measurement taken. **Do not use** |
-| `wujiexhci=1` INTx vs `phxkick` polling | Ruled out earlier (see NOTES.md) |
+| `wujiexhci=1` INTx vs `phxkick` polling | The current setup runs both. Their effect on ring 2 service has not been isolated (§14). |
 | `AMDRyzenCPUPowerManagement` + `ryzenidle=1` | Ruled out earlier; removed from the EFI |
 | 44.1 vs 48 kHz | Not a real variable — the daemon publishes 48 kHz only |
 | Codeless quirk kext (`ForceLargeLockDelay`, `latencyOverride`) | **Properties injected successfully; zero effect.** 35 restarts/10 s, `lockDelayMS` still 24, no override log. Wrong keys — see §6. Kext removed |
@@ -321,3 +321,219 @@ A successful hub test needs continuous playback and no watchdog-driven restart r
 a sustained run. Use the probe's controller-rate numbers for comparison. Its automatic verdict
 uses an assumed healthy counter rate, which still needs a measured healthy baseline. On `XHC0`,
 keyboard and receiver traffic can add to the count, so take a fresh analog control there.
+
+## 12. ADAM Audio D3V and the xHCI event rings
+
+On December 5, 2026, macOS 26.7.3 (25G342) recognized the D3V at `08bb:2704`, USB
+full speed (12 Mb/s), with stereo output at 48 kHz. A Core Audio test sent the same
+low-level 48 kHz signal to each selected device for 20 seconds. The keyboard and
+mouse receiver stayed on the `XHC0` keyboard hub throughout. Replugging to USB-C
+made the D3V the system default, and audio was already active before the test tone
+started there. [ADAM Audio D3V specifications](https://www.adam-audio.com/en/desktop/d3v/)
+
+| Path | Observation | Controller I/O count delta during test |
+|---|---|---:|
+| Direct USB-A on `XHC0` (`1022:15b9`) | One stream start, zero restart requests, and 310 near-threshold messages at 63/64 | 3,526 on XHC0 |
+| Built-in output | Zero USB audio stream starts or restart requests | 844 on XHC0 |
+| Direct USB-C on `XHC3` (`1022:15c0`) | 112 restart requests across a 23-second burst around the test, with a median spacing of 208 ms | 2,709 on XHC3 |
+
+On USB-C, all 112 restart requests were accompanied by an abort of eight requests
+on endpoint `0x02`. The aborts measure the teardown performed during recovery.
+The logs expose no underlying xHCI Missed Service completion code. The comparison
+also changes controller and connection, so it leaves the exact failing layer open.
+
+### What the installed driver does
+
+Static inspection of the local 25G342 boot kernel collection verified that
+`AppleUSBXHCI::start` allocates three interrupters on the generic PCI path.
+`filterOccurred` treats interrupter index 2 specially, and
+`isochronousFilterInterrupt` reads that ring directly. An isochronous descriptor
+construction path sets the Interrupter Target field to 2. A primary-interrupter
+experiment would also need to preserve the isochronous filter and completion
+handoff. The Strix Point report measured delayed consumption on ring 1 with an
+older macOS build. Ring 2 latency on this AuBox remains unmeasured.
+[Strix Point xHCI investigation](https://github.com/thanhnndev/ga403wm-hackintosh/blob/main/docs/USB-XHCI-LAG.md)
+
+The system had both workaround kexts loaded, with `phxkick=1000` and
+`wujiexhci=1`. IORegistry still reported MSI on both PCI providers. The kext
+presence and boot arguments alone do not establish which path delivered audio
+interrupts. The Linux AMD quirk changes long IN service intervals for a
+high-speed scheduling defect on older controller IDs. The D3V runs at full
+speed and both AuBox PCI IDs fall outside that patch's device list.
+[Linux xHCI quirk commit](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable-rc.git/+/cbc889ab0122366f6cdbe3c28d477c683ebcebc2)
+
+### PhoenixXHCIDiag
+
+Build the experimental x86_64 kext with the Tahoe SDK and Command Line Tools.
+
+```bash
+./tools/phoenix-xhci-diag/build.sh "$HOME/phoenix-xhci-diag-build"
+```
+
+The personality targets `XHC3` by default. It checks the provider's AMD PCI ID
+and samples read-only xHCI runtime registers for rings 0 through 2 at a nominal
+5 ms interval for five minutes after attachment. It publishes the sampled
+interrupt enable and pending bits, event ring dequeue pointer changes, longest
+observed busy run and sampler gaps. The controlled comparison is between an
+idle interval and playback on XHC3. A separate XHC0 run requires changing
+`ControllerName` in the source plist and rebuilding.
+
+```bash
+ioreg -r -c PhoenixXHCIDiag -w0 -l
+```
+
+Save snapshots before and after the tone. Compare ring 2 dequeue changes and busy
+time with rings 0 and 1 while checking the audio daemon's restart log. The
+sampler observes register state at discrete intervals. Short interrupt pulses,
+dequeue advances between samples and posted events without a dequeue advance
+can escape detection. It does not read controller DMA memory or expose transfer
+completion codes. A long busy run while other rings advance would support a
+ring-specific service delay. To prove where the delay starts, follow up with a
+trace that can correlate endpoint submission, event posting and service.
+
+If macOS asks for a restart during `kmutil load`, the root-owned source bundle
+must remain available on a persistent path through the reboot. macOS removed
+the first staged copy from `/private/tmp` during reboot, so that attempt never
+attached. Check both `kmutil showloaded` and the IORegistry report before
+interpreting the audio test.
+
+The second attempt preserved v1.0.1 across reboot and macOS added it to the
+auxiliary kernel collection. A load request using the bundle path then started
+the binary, but IOKit reported zero `PhoenixXHCIDiag` instances. This run
+produced no event ring counters. The v1.0.2 source reads the enumerated PCI IDs
+from IORegistry and logs failures when it cannot acquire the work loop, map
+BAR0 or arm the timer. It has passed build, signature and dependency checks.
+Hardware attachment still needs verification.
+
+
+## 13. Fast-loop distortion without a stream restart
+
+After reboot and a fresh enumeration on direct USB-C (`XHC3`), the user reported
+a rapid looping or distorted sound similar to direct USB-A. A 20-second
+playback test on the already-running stream produced zero restarts over the
+capture window. It logged 355 delay warnings, 353 with `timeDiff 63` against
+threshold 64. The median interval between warnings was 64 ms.
+
+The log places the transition at 17:33:35 local time. Repeated watchdog
+restarts continued after reboot and after the diagnostic load. The final
+request was at 17:33:35.205, the port then powered off, and the D3V
+enumerated again at 17:33:35.881 on the same XHC3 port. The new stream
+opened at 17:33:36.005 and stayed open while logging the 63/64 warnings.
+
+A separate run after other playback was paused sent six different one-second
+notes with one-second gaps at 48 kHz. It produced one stream start and one
+stop, zero watchdog restart requests, and 195 delay warnings (190 at
+`63/64`, with the same 64 ms median interval). The only endpoint abort in
+that run was at the final stream stop. The listener reported distorted notes
+and silent gaps. The audible fault was present within the running stream,
+with no continuous background loop during the one-second gaps.
+XHC3's aggregate I/O count increased
+by 1,580 over 12.725 s. The counter measures controller activity and cannot
+establish which audio payloads reached the speaker or whether it played
+repeated samples.
+
+The earlier direct USB-A run on XHC0 with the receiver present showed the
+same steady warning cadence. The earlier direct USB-C failure crossed the
+threshold repeatedly and restarted around every 208 ms. Together these
+measurements support a persistent USB audio service delay in the stream-open
+state as well as a more severe state that triggers resets. The shared
+signature leaves host scheduling, event handling and the D3V playback path
+open pending a transfer-completion or acoustic capture.
+
+The diagnostic binary was loaded but still had no sampler instance in
+IORegistry. The disappearance of restart requests cannot be attributed to
+the sampler, and the zero spurious-interrupt counter does not count
+interrupts that might have been missed.
+
+
+## 14. Live xHCI trace confirms transfer ring underruns
+
+A 20-second DTrace window on the direct USB-C D3V captured a 12.6-second
+six-note run. The trace ran at Apple's isochronous transfer event
+handler, filtering to endpoint ID 4 (endpoint `0x02 OUT`, slot 1).
+The stream started once and stopped once, with zero restart requests.
+
+| Completion | Count |
+|---|---:|
+| Success (1) | 12,200 |
+| Ring underrun (14) | 197 |
+| Stopped (26) | 1 |
+
+A ring underrun means the host controller reached a scheduled OUT service
+opportunity with an empty transfer ring. The 197 underruns over this run
+correspond to about one per 64 ms, matching the audio daemon's warning
+cadence. Every full second during playback contained either 945 or 1,008
+events, both multiples of 63. That pattern suggests completions are
+processed in batches. This locates a data-delivery fault at the USB host
+controller boundary. The trace does not show why the ring wasn't
+replenished in time.
+[xHCI completion code definitions](https://docs.rs/xhci/latest/xhci/ring/trb/event/enum.CompletionCode.html)
+
+A separate live counter run measured six interrupts counted by WujieXhciIntx
+during 12 seconds of idle and seven during the interval containing the
+same playback test. XHC3's I/O count was unchanged during idle and
+increased by 1,576 during the playback interval. WujieXhciIntx's counter is
+global and only measures interrupts handled by that particular workaround.
+It cannot measure all interrupt delivery on XHC3.
+
+Static inspection confirmed that PhxXhciKick calls the interrupt event
+source's `signalInterrupt()`, which wakes Apple's work-loop action.
+On this Tahoe build, the separate `isochronousFilterInterrupt` function
+drains ring 2 before the action processes those completions. The trace
+counted 241 filter calls versus 72,822 action calls across controllers.
+Those are call counts across the full window, including idle time.
+A second run observed 196 ring underruns. Of the 195 gaps between them,
+194 were exactly 64 ms and one was 72 ms, at millisecond resolution.
+Of the 198 milliseconds containing completion events, 194 contained 63
+events. The 1,577 isochronous request submissions also clustered in bursts
+about 64 ms apart. At 195 of the 196 underruns, the previous request
+submission occurred 32.768–65.535 ms earlier. This is consistent with the
+queue draining and being refilled in bursts.
+
+The installed driver's `isochronousFilterInterrupt` checks the ring's
+Event Handler Busy bit before it reads the ring. Simply calling the
+work-loop action more often cannot shorten the notification interval.
+Apple's isochronous descriptor code can inhibit interrupts on individual
+frames via the Block Event Interrupt flag. The measurements have yet to
+distinguish whether the 64 ms spacing starts with descriptor interrupt
+selection or with the controller's interrupt delivery. A direct-port fix
+must keep the transfer queue supplied before it empties. Verify it by
+repeating the note test with clean audio and zero recurring code-14 events.
+
+
+## 15. Work-loop servicing eliminates the underruns on the test SSD
+
+On December 6, OpenCore applied the first experiment, which requested an
+interrupt on isochronous USB frame boundaries. Both direct ports still
+distorted and logged the same 64 ms pattern. The second experiment replaced
+that entry and runs the isochronous filter during the existing work-loop
+cycle. It skips the filter's Event Handler Busy early exit so the ring
+reader can check its cycle bit even between hardware interrupts. The
+driver retains its active-state checks and ring synchronization.
+
+OpenCore applied the second entry once on the SSD boot. The D3V was attached
+directly to `XHC0` at 12 Mb/s via the USB-A adapter. The user reported clean
+playback. During the same six-note test, DTrace counted 12,536 successful
+completions on endpoint `0x02 OUT`, zero ring underruns, and one stopped
+completion at teardown. Completions typically arrived in batches spaced
+10–11 ms apart. The USB audio daemon logged one start, one stop, zero delay
+warnings, and zero restart requests.
+
+The same six-note playback test also sounded clean on direct USB-C
+(`XHC3`, 12 Mb/s). The daemon logged zero delay warnings and zero restart
+requests during the run, and the controller I/O count advanced by 1,581.
+The direct USB-C test used the audio logs and the listener's report.
+The per-transfer completion trace was captured on USB-A.
+
+The repository EFI ships the same enabled patch as the test SSD. OpenCore
+matches Darwin `25.6.0` and the verified byte pattern. The accompanying
+generator checks the full boot kernel collection hash and macOS build
+`25G342` before it writes a separate config. Disable the entry before booting
+another macOS build until the branch targets and playback have been
+validated there.
+
+The fix applies to the isochronous work loop for the controller, without a
+speaker-specific USB ID. The current result covers this AuBox, this macOS
+build and the D3V. To revert or isolate a regression, disable the
+`AuBox 25G342` xHCI entry in OpenCore's `Kernel → Patch` or restore your
+pre-change OpenCore config, then reboot.

@@ -1782,6 +1782,64 @@
 				<key>Skip</key>
 				<integer>0</integer>
 			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>Base</key>
+				<string></string>
+				<key>Comment</key>
+				<string>AuBox 25G342 test: service the isochronous event ring on the work loop</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				SIsDSInfTIn+RIny/5DACwAASIsDSInfMfZEifL/kNAL
+				AABIiwNIi4DgCwAASInfTIn+RInySIPECFtBXkFfXf/g
+				i4O0BAAAqEAPhLoAAAAPuuAec1XoltJa/YP4AXVLSIsD
+				SInfMfb/kIgDAABJicZIiwNIid8x9v+QuAMAAEiNPdhZ
+				AgBIjQ0PRgIATI0F9FkCAEyJ9kiJwjHASIPECFtBXkFf
+				Xekmf7b9SIsF9/kCAEyLMEiLA0iJ3zH2/5CIAwAASYnH
+				SIsDSInfMfb/kLgDAABMjRWtWQIATI0dukUCAEiNPXhJ
+				//9IjQ1RrQIATIn2MdJNifhJicExwEFSQVPou22z/UiD
+				xBBIg8QIW0FeQV9dw1VIieVBV0FWQVVBVFNIgezIAAAA
+				SYn2SIn7SIsFG/oCAEiLAEiJRdDov1i4/YnBsAGEyQ+F
+				cgMAAIuLsAIAAIP5AQ+FYwMAAEiLu1AOAABIiwf/kGAB
+				AABIi7tQDgAASIsH/5BoAQAAhMAPhDkDAAA=
+				</data>
+				<key>Identifier</key>
+				<string>com.apple.driver.usb.AppleUSBXHCI</string>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>MaxKernel</key>
+				<string>25.6.0</string>
+				<key>MinKernel</key>
+				<string>25.6.0</string>
+				<key>Replace</key>
+				<data>
+				SInfTIn+6AoBAABIiwNIid9Mif5EifL/kMALAABIid8x
+				9kSJ8ugpCAAASInfTIn+RInySIPECFtBXkFfXelFDgAA
+				i4O0BAAAqEAPhLoAAAAPuuAec1XoltJa/YP4AXVLSIsD
+				SInfMfb/kIgDAABJicZIiwNIid8x9v+QuAMAAEiNPdhZ
+				AgBIjQ0PRgIATI0F9FkCAEyJ9kiJwjHASIPECFtBXkFf
+				Xekmf7b9SIsF9/kCAEyLMEiLA0iJ3zH2/5CIAwAASYnH
+				SIsDSInfMfb/kLgDAABMjRWtWQIATI0dukUCAEiNPXhJ
+				//9IjQ1RrQIATIn2MdJNifhJicExwEFSQVPou22z/UiD
+				xBBIg8QIW0FeQV9dw1VIieVBV0FWQVVBVFNIgezIAAAA
+				SYn2SIn7SIsFG/oCAEiLAEiJRdDov1i4/YnBsAGEyQ+F
+				cgMAAIuLsAIAAIP5AQ+FYwMAAEiLu1AOAABIiwf/kGAB
+				AABIi7tQDgAASIsH/5BoAQAAhMBmDx9EAAA=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+			</dict>
 		</array>
 		<key>Quirks</key>
 		<dict>

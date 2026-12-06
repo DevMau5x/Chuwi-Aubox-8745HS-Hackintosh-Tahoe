@@ -31,7 +31,7 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | DisplayPort and ARZOPA USB-C | Extended desktop at 4K60 and 1080p144 on the reference setup |
 | Ethernet | Both RTL8125 ports |
 | Stock RTL8852BE Wi-Fi | WPA2-Personal connection verified with AirPort_RTW89 0.7.1 on the test machine |
-| Audio | Built-in analog jack. A tested full-speed USB audio device plays cleanly through the Apple Keyboard Hub or directly over USB-A with the mouse receiver connected |
+| Audio | Built-in analog jack and USB audio through the included AuBox xHCI fix on Tahoe build `25G342` |
 | Storage and USB | NVMe and USB peripherals |
 | S4 hibernate | Sleep and resume verified |
 
@@ -43,10 +43,29 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | DisplayPort after a USB-C-only boot | A DP cable is detected, but the driver cannot initialize the DP link from that boot state. Boot with both monitors connected to use both |
 | USB-C display compatibility | Automatic USB-C-only activation is configured for the reference ARZOPA and AuBox USB-C port |
 | USB-C file transfers | External-drive file copies remain untested |
-| Direct USB-C audio | The tested full-speed USB audio device stutters over a direct USB-C to USB-C cable |
+| USB audio compatibility | The xHCI fix is verified on the AuBox with Tahoe build `25G342` and the ADAM Audio D3V. Other speakers and macOS builds need testing |
 | Wi-Fi WPA3, Bluetooth, and AirDrop | WPA3-only join unverified. Stock Bluetooth is unreliable and AirDrop is unavailable |
 | Hardware video decoding | VCN unavailable |
 | Display power cycling | Repeated off/on cycles can crash WindowServer. See the sleep notes for the workaround |
+
+## USB audio on macOS Tahoe
+
+The included EFI enables the xHCI work-loop fix for **macOS 26.7.3
+(`25G342`)** on the AuBox. It services isochronous completions before the
+audio queue drains. It applies at the USB controller and has no speaker
+vendor or product ID restriction. Keep the included `PhxXhciKick.kext` and
+the reference `phxkick=10000` and `wujiexhci=1` boot arguments.
+
+The ADAM Audio D3V played cleanly through both direct USB-C and USB-A
+with a USB-C adapter. The USB-A hardware trace recorded zero ring
+underruns. The fix is intended for class-compliant USB audio devices
+that use the same xHCI path. Compatibility with other devices has not been verified. Check
+`sw_vers -buildVersion` before using the entry on another macOS
+installation. Disable the `AuBox 25G342` xHCI entry in OpenCore's
+`Kernel → Patch` before booting a different build until it has been
+verified there.
+
+[USB audio test results and recovery notes](docs/USB-AUDIO.md#15-work-loop-servicing-eliminates-the-underruns-on-the-test-ssd)
 
 ## ARZOPA USB-C display
 
