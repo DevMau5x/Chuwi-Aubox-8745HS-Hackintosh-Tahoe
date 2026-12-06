@@ -11,6 +11,7 @@ OpenCore configuration for the **Chuwi AuBox Ryzen 7 8745HS** with Radeon 780M g
 Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer to **8 GB**, generate your own `MacPro7,1` SMBIOS values, and keep OpenCore’s output resolution at `Max`. Use **full-size DisplayPort** for 4K at 60 Hz.
 
 The GitHub EFI is ready for installation over Ethernet after you set SMBIOS.
+It includes the Bluetooth configuration for the stock Realtek card.
 To reproduce the stock Realtek Wi-Fi configuration from the tested SSD, run
 `python3 scripts/install-francium-wifi.py EFI/OC` before copying the EFI to the
 USB. The script downloads the pinned Wi-Fi bundles, verifies their checksums,
@@ -31,6 +32,7 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | DisplayPort and ARZOPA USB-C | Extended desktop at 4K60 and 1080p144 on the reference setup |
 | Ethernet | Both RTL8125 ports |
 | Stock RTL8852BE Wi-Fi | WPA2-Personal connection verified with AirPort_RTW89 0.7.1 on the test machine |
+| Stock Realtek Bluetooth | Pairing and audio playback through a Bluetooth speaker verified on Tahoe 26.7.3 (`25G342`) |
 | Audio | Built-in analog jack and USB audio through the included AuBox xHCI fix on Tahoe build `25G342` |
 | Storage and USB | NVMe and USB peripherals |
 | S4 hibernate | Sleep and resume verified |
@@ -44,9 +46,17 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | USB-C display compatibility | Automatic USB-C-only activation is configured for the reference ARZOPA and AuBox USB-C port |
 | USB-C file transfers | External-drive file copies remain untested |
 | USB audio compatibility | The xHCI fix is verified on the AuBox with Tahoe build `25G342` and the ADAM Audio D3V. Other speakers and macOS builds need testing |
-| Wi-Fi WPA3, Bluetooth, and AirDrop | WPA3-only join unverified. Stock Bluetooth is unreliable and AirDrop is unavailable |
+| Wi-Fi WPA3 and AirDrop | WPA3-only join unverified. AirDrop is unavailable in this configuration |
 | Hardware video decoding | VCN unavailable |
 | Display power cycling | Repeated off/on cycles can crash WindowServer. See the sleep notes for the workaround |
+
+## Bluetooth on macOS Tahoe
+
+The included EFI maps the stock Realtek radio (`0BDA:B85B`) to internal USB
+port `XHC0 → HS05` and loads RealtekBluetoothFirmware 1.0.0 and BlueToolFixup
+2.7.2 after Lilu. Boot with this EFI, pair the speaker in **System Settings →
+Bluetooth**, then select it under **Sound → Output**. The test machine also
+recognized the JBL Live 770NC as a stereo Bluetooth output.
 
 ## USB audio on macOS Tahoe
 

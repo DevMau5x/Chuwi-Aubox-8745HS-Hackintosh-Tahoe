@@ -32,18 +32,18 @@ interface on each. A transition-mode join alone cannot establish WPA3 support.
 To roll back, restore `config.plist.pre-francium-wifi` to `config.plist` on the same ESP
 and restart. Use a known-good EFI USB to boot if needed. The previous kexts stay in place.
 
-## Bluetooth isolation
+## Stock Realtek Bluetooth
 
-macOS reported Bluetooth off, but the internal Realtek Bluetooth USB device
-(`0bda:b85b`) still enumerated on XHC0 port 5. The internal EFI's USBToolBox
-injector now has an XHC0-specific map that omits port 5 and retains ports 1–4
-and 6–7. The keyboard hub and USB receiver were on port 3. This masks the USB
-Bluetooth function in macOS. PCIe Wi-Fi remains configured as before.
+The reference AuBox paired and played audio through a Bluetooth speaker on
+Tahoe 26.7.3 (`25G342`) with the stock radio (`0BDA:B85B`). The earlier Wi-Fi
+diagnostic map hid XHC0 port 5. The current USBToolBox map exposes that port
+as `HS05` with connector type `255` (internal). OpenCore loads
+RealtekBluetoothFirmware 1.0.0 and BlueToolFixup 2.7.2 after Lilu.
 
-After reboot, `ioreg -p IOUSB -w0` should no longer show `Bluetooth Radio`.
-Retest Wi-Fi after the idle interval that previously triggered the failure.
-To undo, restore `EFI/OC/UTBDefault.Info.plist.pre-bluetooth-disable` on the ESP
-to `EFI/OC/Kexts/UTBDefault.kext/Contents/Info.plist` and restart.
+Use `ioreg -r -c IOUSBHostDevice -w0` to check for `RealtekFirmwareLoaded`,
+and `system_profiler SPBluetoothDataType` to check the controller state.
+The reference system reported `THIRD_PARTY_DONGLE` over USB while both
+AirPort_RTW89 0.7.1 Wi-Fi kexts were loaded.
 
 The sections below record work on the previous driver.
 

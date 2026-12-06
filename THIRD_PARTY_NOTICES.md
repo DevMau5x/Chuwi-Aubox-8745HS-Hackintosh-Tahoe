@@ -11,6 +11,8 @@ This snapshot bundles third-party binaries for reproducibility. All rights remai
 | vbl-timing / dbuf patch | izerok/k8-tahoe-hackintosh | per repo |
 | AirportRTW (RTL8852BE) | souissiak1-maker/AirportRTW | per repo (itlwm-derived, GPL-2.0 portions) |
 | AirPort_RTW89 0.7.1 (optional download) | FranciumOS-org/AirPort_RTW89 | GPL-2.0, with upstream component and firmware notices |
+| RealtekBluetoothFirmware 1.0.0 | [Nguyen12345tt, tagged source](https://github.com/Nguyen12345tt/RealtekBluetoothFirmware/tree/1.0.0) | GPL-3.0-only and the bundled Realtek firmware license |
+| BlueToolFixup 2.7.2 | [Acidanthera BrcmPatchRAM, tagged source](https://github.com/acidanthera/BrcmPatchRAM/tree/2.7.2) | GPL-2.0 |
 | SimpleHDA | laobamac/SimpleHDA | per repo |
 | AMDRyzenCPUPowerManagement | trulyspinach/SMCAMDProcessor | GPL-3.0 |
 | USBToolBox / UTBDefault | USBToolBox | per repo |

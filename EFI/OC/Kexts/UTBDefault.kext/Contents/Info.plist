@@ -35,7 +35,7 @@
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 		</dict>
-		<key>Chuwi-XHC0-NoBluetooth</key>
+		<key>Chuwi-XHC0</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
 			<string>com.dhinakg.USBToolBox.kext</string>
@@ -90,6 +90,15 @@
 						</data>
 						<key>UsbConnector</key>
 						<integer>0</integer>
+					</dict>
+					<key>HS05</key>
+					<dict>
+						<key>port</key>
+						<data>
+						BQAAAA==
+						</data>
+						<key>UsbConnector</key>
+						<integer>255</integer>
 					</dict>
 					<key>SS06</key>
 					<dict>

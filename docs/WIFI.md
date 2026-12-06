@@ -1,28 +1,27 @@
 # WiFi / Bluetooth — card compatibility & swap guide (Chuwi AuBox 8745HS)
 
-## Current result (2026-12-04)
+## Current result (2026-12-06)
 
 The test machine booted with FranciumOS AirPort_RTW89 **0.7.1** on the stock RTL8852BE.
 Both `com.rtw89.driver` and `com.rtw89.front` were loaded. macOS reported an active
 **WPA2-Personal** connection, an IPv4 address on `en2`, and the default IPv4 route through
 `en2`. A WPA3-only join remains unverified. The older AirportRTW scan and handshake failures
 below describe previous builds. See the [Wi-Fi summary](WIFI-SUMMARY.md) for the migration
-and rollback details.
+and rollback details. The stock `0BDA:B85B` Bluetooth radio also paired and
+played speaker audio on Tahoe 26.7.3. See the [Bluetooth setup](../README.md#bluetooth-on-macos-tahoe).
 
-## Stock card: Realtek RTL8852BE (`10ec:b852`) — DOES NOT WORK on Tahoe
+## Earlier stock-card tests with AirportRTW
 
-**Replace it. This is not a tuning problem.** On macOS Tahoe 26.7.x the stock card cannot be used as
-working WiFi:
+The older AirportRTW build had these limitations on Tahoe 26.7.x:
 
 - Driven by `AirportRTW` (native Tahoe build). The kext loads and the chip powers up, so it *looks*
   present — but **scanning and association do not work reliably**: scan results never reach
   `airportd` and joins fail with a `-3905` timeout (upstream issues #16/#17).
-- On this machine it frequently fails to join at all. Bluetooth is experimental at best.
+- On this machine the older Wi-Fi driver frequently failed to join.
 - There is no kext setting, EFI quirk or firmware load order that fixes this; the limitation is in
   the driver's Tahoe support.
 
-The kext is still shipped in the EFI so the card is *detected*, which is useful for confirming the
-slot works — but plan on a swap (below) or Ethernet from the start.
+The EFI keeps the older kext disabled. The card-swap notes below record earlier troubleshooting.
 
 ## Recommended replacement: Intel AX210 (or AX200)
 The AuBox WiFi slot is **M.2 2230 A/E-key**. Swap to:

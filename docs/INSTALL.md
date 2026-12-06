@@ -2,7 +2,7 @@
 
 The reference setup runs **Tahoe 26.7.3 (25G342)** with Radeon 780M Metal,
 3840×2160 at 60 Hz on full-size DisplayPort, an extended ARZOPA at 1920×1080
-and 144 Hz over USB-C, stock RTL8852BE Wi-Fi, Ethernet and ADAM Audio D3V.
+and 144 Hz over USB-C, stock RTL8852BE Wi-Fi and Bluetooth, Ethernet and ADAM Audio D3V.
 
 A fresh GitHub checkout supplies the OpenCore template and installer scripts.
 For an exact reinstall, use the matching `PhxGPU` build and board-specific
@@ -23,8 +23,8 @@ a starting point for a new build.
    existing four values.
 3. For the tested stock RTL8852BE Wi-Fi setup, run the following from the
    repository root on macOS. This fetches pinned upstream bundles, verifies
-   their checksums, and enables the tested boot entries. This configuration
-   leaves the stock internal Bluetooth USB function isolated.
+   their checksums, and enables the tested Wi-Fi entries. The EFI also includes
+   the stock Realtek Bluetooth setup. See [Bluetooth on macOS Tahoe](../README.md#bluetooth-on-macos-tahoe).
 
    ```bash
    python3 scripts/install-francium-wifi.py EFI/OC
