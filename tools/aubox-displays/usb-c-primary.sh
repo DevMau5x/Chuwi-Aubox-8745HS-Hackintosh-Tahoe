@@ -11,10 +11,11 @@ graphics_ready() {
     [[ $(sysctl -n debug.phxfb_hold 2>/dev/null) == 0 ]] || return 1
     [[ $(sysctl -n debug.phxagdc 2>/dev/null) == 1 ]] || return 1
     frames=$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null) || return 1
-    [[ $frames =~ ^[0-9]+$ ]] && (( frames >= 8 ))
+    [[ $frames =~ ^[0-9]+$ ]] && (( frames >= 8 )) || return 1
+    printf '%s\n' "$frames"
 }
 
-if [[ $# -eq 1 && $1 == --check-ready ]]; then
+if [[ $# -eq 1 && $1 == --frame-count ]]; then
     graphics_ready
     exit $?
 fi
@@ -136,7 +137,7 @@ lock_held=1
 exec >>/var/log/aubox-usbc-primary.log 2>&1
 echo "== $(date '+%F %T') USB-C-only 144 Hz startup"
 [[ $(/usr/bin/python3 "$here/display-topology.py") == usb-c-primary ]]
-graphics_ready
+graphics_ready >/dev/null
 [[ $("$tool" aux rd 0x100 2) =~ ^14[[:space:]]84[[:space:]]*$ ]]
 # The firmware's active AUX path did not reliably return EDID over I2C.
 # This machine is configured for the ARZOPA on the tested USB-C port.

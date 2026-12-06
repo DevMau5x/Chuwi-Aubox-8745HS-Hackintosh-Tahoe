@@ -6,8 +6,34 @@ cd "$(dirname "$0")" || exit 1
 phxctl=/Users/Shared/gpu/phxctl/phxctl
 r() { "$phxctl" regs "$1" | awk 'NF == 2 {print $2}'; }
 attempted=0
+last_pid=
+last_frames=0
+stable_samples=0
 while :; do
     sleep 3
+    early=0
+    if ! ./desktop-usbc.sh --check-ready >/dev/null 2>&1; then
+        # These checks read counters only. Do not open a framebuffer or
+        # PhxBringup user client until WindowServer is drawing steadily.
+        pid=$(pgrep -x WindowServer) || pid=
+        frames=$(./usb-c-primary.sh --frame-count 2>/dev/null) || frames=
+        if [[ ! $pid =~ ^[0-9]+$ || ! $frames =~ ^[0-9]+$ ]]; then
+            last_pid=
+            stable_samples=0
+            continue
+        fi
+        if [[ $pid == "$last_pid" ]] && (( frames > last_frames )); then
+            (( stable_samples += 1 ))
+        else
+            stable_samples=0
+        fi
+        last_pid=$pid
+        last_frames=$frames
+        (( stable_samples >= 2 )) || continue
+        route=$(ioreg -rc PhxAMDFB -d1 | awk -F '"' '/PhxFBFirmwareRoute/ {print $4}')
+        [[ $route == USB-C ]] || continue
+        early=1
+    fi
     state=$(./fb1cfg show 2>/dev/null) || continue
     hpd=$(r 0x53ec) || continue
     [[ $hpd =~ ^0x[0-9a-fA-F]+$ ]] || continue
@@ -20,13 +46,13 @@ while :; do
     usb=$(r 0x5872) || continue
     [[ $dp =~ ^0x[0-9a-fA-F]+$ && $usb =~ ^0x[0-9a-fA-F]+$ ]] || continue
     if (( (dp & 1) == 0 && (usb & 1) != 0 )); then
-        ./usb-c-primary.sh --check-ready >/dev/null 2>&1 || continue
+        ./usb-c-primary.sh --frame-count >/dev/null 2>&1 || continue
         attempted=1
+        if (( early )); then echo "USB-C fast activation after steady WindowServer frames."; fi
         ./usb-c-primary.sh --startup || echo 'USB-C-only automatic activation exited. See /var/log/aubox-usbc-primary.log.'
         continue
     fi
-    (( (dp & 1) != 0 && (usb & 1) == 0 )) || continue
-    ./desktop-usbc.sh --check-ready >/dev/null 2>&1 || continue
+    (( !early && (dp & 1) != 0 && (usb & 1) == 0 )) || continue
     # Match the validated EDID vendor/product before using the stored timings.
     identity=
     for delay in 1 2 3; do

@@ -168,9 +168,12 @@ sudo install -o root -g wheel -m 600 "$vbios" /Users/Shared/gpu/vbios.bin
 sudo tools/aubox-displays/install-auto-activation.sh "$runtime_source" "$runtime_source/plans"
 ```
 
-With only the ARZOPA connected at boot, the daemon waits for WindowServer to
-draw frames, then activates **1080p144** and hides the firmware framebuffer.
-The reference system reached the new mode about 25 seconds after cold boot.
+With only the ARZOPA connected at boot, the daemon waits for the same
+WindowServer process to draw frames across multiple samples before opening GPU
+clients. It then activates **1080p144** and hides the firmware framebuffer.
+The guarded switch reached the new mode in about 27–31 seconds on the
+reference system. When the early readiness check does not pass, the daemon
+waits for the full PhxBoot check.
 With both monitors connected, the daemon waits for PhxBoot, checks the
 ARZOPA’s EDID, and tries **1080p144**, then **1080p60**. Build and install the
 menu app as your logged-in user for refresh-rate switching in the dual-display

@@ -27,7 +27,7 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | --- | --- |
 | Radeon 780M graphics | Metal acceleration through nullarc |
 | Full-size DisplayPort only | 4K at 60 Hz with HiDPI |
-| ARZOPA USB-C only | Automatic 1920×1080 at 144 Hz with Metal. Verified about 25 seconds after cold boot |
+| ARZOPA USB-C only | Automatic 1920×1080 at 144 Hz with Metal. Guarded fast switch verified about 27–31 seconds after cold boot |
 | DisplayPort and ARZOPA USB-C | Extended desktop at 4K60 and 1080p144 on the reference setup |
 | Ethernet | Both RTL8125 ports |
 | Stock RTL8852BE Wi-Fi | WPA2-Personal connection verified with AirPort_RTW89 0.7.1 on the test machine |
@@ -72,10 +72,12 @@ verified there.
 Install the included `PhxAccel.kext` and the [AuBox display runtime](docs/INSTALL.md#4-set-up-the-arzopa-usb-c-display).
 OpenCore supplies `phxfb-usbc-test` to publish a second framebuffer. Keep
 `UEFI/Output/Resolution=Max` so DisplayPort boots at 4K. With the ARZOPA as the
-only connected screen, the runtime waits for WindowServer to draw frames, then
+only connected screen, the runtime checks that the same WindowServer process
+is drawing frames across multiple samples before opening GPU clients. It then
 switches to 1080p144 and removes the firmware framebuffer from the desktop.
-PhxBoot continues its crash check. A brief blank interval during DisplayPort
-link training is normal.
+If the early readiness check does not pass, the service waits for the full
+PhxBoot check. A brief blank interval during DisplayPort link training is normal.
+Restart can still stall with only the ARZOPA connected.
 
 With both screens connected at boot, full-size DisplayPort keeps its
 firmware-selected mode. AuBox Displays provides 60/144 Hz controls for the
@@ -95,11 +97,15 @@ asking for a password.
 
 ## Video memory boot arguments
 
-The reference BIOS reserves **8 GiB UMA**. The optional settings below change
-driver allocation limits in MiB. The BIOS reservation is configured separately.
-Add only the arguments you need to OpenCore’s `NVRAM → Add` entry for
-`7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args`, then reboot. Install the
-updated EFI PhxBringup and macOS-side PhxAccel together.
+The reference BIOS reserves **8 GiB UMA**. The bundled drivers use the reference
+budgets shown below. The experimental builds from commit `a4471c1` supported
+lower limits through optional boot arguments in MiB. The current bundles do
+not read these arguments. The pre-test drivers were restored during recovery
+from a graphics startup stall. The cause of the stall remains unconfirmed.
+
+If testing the experimental builds, use the matching PhxBringup and PhxAccel
+pair. Add the desired arguments to OpenCore’s `NVRAM → Add` entry for
+`7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args`, then reboot.
 
 | Argument example | What it controls | Default | Accepted values |
 | --- | --- | ---: | ---: |
