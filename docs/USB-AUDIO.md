@@ -537,3 +537,26 @@ speaker-specific USB ID. The current result covers this AuBox, this macOS
 build and the D3V. To revert or isolate a regression, disable the
 `AuBox 25G342` xHCI entry in OpenCore's `Kernel → Patch` or restore your
 pre-change OpenCore config, then reboot.
+
+## 16. Experimental ring readiness check
+
+The verified SSD fix attempts to drain ring 2 on every existing work-loop
+cycle. The optional readiness check inspects the next event's cycle bit
+under Apple's isochronous spin lock. It skips the dequeue and completion
+path when the event is unavailable and the filter did not observe a
+hardware Event Handler Busy indication. It follows ring activity when a
+speaker and a storage device swap ports. It leaves Apple's bulk handler
+and the existing controller interrupt and polling settings in place.
+
+Generate a separate candidate config on the supported Tahoe build.
+
+```bash
+python3 scripts/build-xhci-audio-test.py --ready-only EFI/OC/config.plist /tmp/config-ring2-ready.plist
+```
+
+The candidate was checked in an x86 emulator for both cycle states,
+multiple dequeue positions and the hardware acknowledgement case. The
+committed EFI still contains the hardware-verified fix from §15.
+Hardware testing of the candidate should cover audio alone, storage alone,
+and both in use on the same controller. Compare audio underruns, storage
+throughput, resets, and file checksums before promoting the candidate.
