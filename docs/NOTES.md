@@ -21,7 +21,8 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
   **and** the izerok/K8 vbl-timing/dbuf patch (ported by hand; 6/9 phxfb hunks conflicted).
 - Without the K8 dbuf patch: horizontal tearing. Without the wake gate: display freezes on wake.
 - Metal plugin: nullarc **v0.4.0** `NVMTLDriver.bundle` + `nvmtl` (ABI VRAM=2/GPUVA=1) matches this PhxAccel.
-- `PhxBringup` (EFI) must be the ptfix/hibernate-resume build (kHiTotal 3840M) to match the VRAM pool.
+- The EFI bundles [PhxBringup build 47](VCN.md) with 6144 MiB each for RADV high VRAM and GTT.
+  The separate PhxAccel surface pool uses the 3840 MiB limit above.
 - BIOS UMA must be 8G or the 2 GB contiguous pool fails and drops to 512 MB.
 
 ## Display: DP vs HDMI vs USB-C

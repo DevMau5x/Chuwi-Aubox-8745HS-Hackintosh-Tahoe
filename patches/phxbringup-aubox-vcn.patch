@@ -1,0 +1,277 @@
+--- a/src/phxbringup/PhxBringup.cpp
++++ b/src/phxbringup/PhxBringup.cpp
+@@ -47,6 +47,29 @@
+            "ms without progress before a hung submission's waves are killed (0 off)");
+ SYSCTL_INT(_debug, OID_AUTO, phx_hang_kills, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gHangKills, 0,
+            "hung submissions whose waves were killed");
++// Occupancy of the two fixed-size tables (maps: kMaxMaps, BO handles: PHXN_MAX_BOS-1) and the refusals
++// that had no log of their own. A full table refuses every allocation regardless of its size, so it looks
++// like an out-of-memory failure while the VRAM/GTT accounting stays healthy.
++static volatile SInt64 gMapsUsed, gMapsPeak, gBosUsed, gBosPeak, gHostUsed, gHostPeak;
++static volatile SInt64 gRefuseMapFull, gRefuseBoFull, gRefuseHostCap, gRefuseHostFull;
++SYSCTL_QUAD(_debug, OID_AUTO, phx_maps_used, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMapsUsed, "GPU VA map slots in use");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_maps_peak, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMapsPeak, "high-water mark of map slots");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_bos_used, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gBosUsed, "BO handles in use");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_bos_peak, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gBosPeak, "high-water mark of BO handles");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_host_used, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHostUsed, "bytes of host-imported BOs");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_host_peak, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHostPeak, "high-water mark of host imports");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_refuse_map_full, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gRefuseMapFull, "GemVa MAP refused: no free map slot");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_refuse_bo_full, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gRefuseBoFull, "BoCreate refused: no free handle");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_refuse_host_cap, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gRefuseHostCap, "BoImportHost refused: cap or max size");
++SYSCTL_QUAD(_debug, OID_AUTO, phx_refuse_host_full, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gRefuseHostFull, "BoImportHost refused: no free handle");
++
++static inline void
++phxStat(volatile SInt64 *v, SInt64 delta, volatile SInt64 *peak)
++{
++    const SInt64 n = OSAddAtomic64(delta, v);
++    if (peak && n > *peak)
++        *peak = n;
++}
+ // VCN 4.0.2 (video decode). debug.phxvcn=1 adopts the VCN0 unified ring a user-space bring-up left running (ring and
+ // fence in VRAM: the fence page follows the 4 KiB ring), 2 runs a ring test from the kext, 0 forgets the ring.
+ // debug.phxmmvm=1 turns MMHUB VM translation on with the values Linux programs on this chip (the firmware leaves MMHUB
+@@ -247,10 +270,17 @@
+
+ // Pools reported to RADV. E1 backs every BO with system memory, so these are budgets, not hardware:
+ // BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
++// kHiTotal + kGttCap: 3 GiB + 3 GiB reached the abort at cycle 12 with both pools 96-99% full
++// (3293 MB VRAM + 2936 MB GTT), so the budgets were still the binding constraint. Now 6 + 6 GiB on a
++// 32 GiB machine, to see whether occupancy plateaus (a bounded SurfacePool working set) or keeps
++// climbing ~570 MB per display cycle (a leak). kPtChunks must cover the sum - see VmCtx below.
+ static constexpr uint64_t kVisTotal = 256ull << 20;
+-static constexpr uint64_t kHiTotal = 1536ull << 20;
+-static constexpr uint64_t kGttCap = 512ull << 20;
+-static constexpr uint64_t kGttMaxBo = 256ull << 20;
++static constexpr uint64_t kHiTotal = 6144ull << 20;
++// WindowServer's full-screen capture surfaces survive display power cycles and fill both pools;
++// with a 512 MB cap the GTT fallback was refused too, and the capture texture allocation failed.
++// GTT is wired system memory mapped page by page, so the cap is a policy limit, not a hardware one.
++static constexpr uint64_t kGttCap = 6144ull << 20;
++static constexpr uint64_t kGttMaxBo = 512ull << 20;
+ static constexpr uint64_t kHostCap = 4096ull << 20, kHostMaxBo = 1024ull << 20;   // host imports, per client
+ static constexpr uint64_t kVaMask = (1ull << 48) - 1;
+ static constexpr int kMaxMaps = 4096;
+@@ -386,7 +416,13 @@
+     // A context's page tables, in physically contiguous 64 KiB chunks allocated as it maps (most contexts need one or
+     // two): a single 4 MiB contiguous pool per context failed once memory was fragmented. Table i is page i % 16 of
+     // chunk i / 16; table 0 is the root.
+-    static constexpr uint32_t kPtChunkBytes = 64u << 10, kPtChunkPages = kPtChunkBytes / 4096, kPtChunks = 64;
++    // Each leaf PT page maps 512 * 4 KiB = 2 MiB of VA, so kPtChunks * kPtChunkPages pages cap the
++    // mappable memory per VM context (~2 GiB at 64 chunks). Raising the GTT cap did not raise this,
++    // and WindowServer's capture surfaces then failed to MAP with both memory heaps still roomy.
++    // Chunks are lazily allocated 64 KiB contiguous buffers, so 512 chunks cost at most 32 MiB per context.
++    // 512 * 16 * 2 MiB = 16 GiB, which covers the sum of every pool cap (kHiTotal 6 + kGttCap 6 +
++    // kHostCap 4). Keep this >= that sum whenever a pool cap is raised, or mappings fail first.
++    static constexpr uint32_t kPtChunkBytes = 64u << 10, kPtChunkPages = kPtChunkBytes / 4096, kPtChunks = 512;
+     struct VmCtx {
+         IOBufferMemoryDescriptor *chunk[kPtChunks];
+         uint64_t chunkPhys[kPtChunks];
+@@ -645,6 +681,16 @@
+         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
+         sysctl_unregister_oid(&sysctl__debug_phx_hang_ms);
+         sysctl_unregister_oid(&sysctl__debug_phx_hang_kills);
++        sysctl_unregister_oid(&sysctl__debug_phx_maps_used);
++        sysctl_unregister_oid(&sysctl__debug_phx_maps_peak);
++        sysctl_unregister_oid(&sysctl__debug_phx_bos_used);
++        sysctl_unregister_oid(&sysctl__debug_phx_bos_peak);
++        sysctl_unregister_oid(&sysctl__debug_phx_host_used);
++        sysctl_unregister_oid(&sysctl__debug_phx_host_peak);
++        sysctl_unregister_oid(&sysctl__debug_phx_refuse_map_full);
++        sysctl_unregister_oid(&sysctl__debug_phx_refuse_bo_full);
++        sysctl_unregister_oid(&sysctl__debug_phx_refuse_host_cap);
++        sysctl_unregister_oid(&sysctl__debug_phx_refuse_host_full);
+         sysctl_unregister_oid(&sysctl__debug_phx_mmflush_all);
+         sysctl_unregister_oid(&sysctl__debug_phx_wait_us);
+         sysctl_unregister_oid(&sysctl__debug_phx_ringflush);
+@@ -1170,6 +1216,10 @@
+         const addr64_t pa = md->getPhysicalSegment(off + p, &segLen, kIOMemoryMapperNone);
+         uint64_t *pte = pa ? vmPte(c, va + p, true) : nullptr;
+         if (!pte) {
++            static unsigned said; if (said++ < 24)
++                IOLog("PhxBringup: VM map refuse at va 0x%llx (+%llu MB of %llu MB): pa %s, PT pages %u/%u\n",
++                      (unsigned long long)(va + p), (unsigned long long)(p >> 20), (unsigned long long)(size >> 20),
++                      pa ? "ok" : "MISSING", (unsigned)c.used, (unsigned)c.pages);
+             r = pa ? kIOReturnNoMemory : kIOReturnVMError;
+             break;
+         }
+@@ -2496,6 +2546,16 @@
+         sysctl_register_oid(&sysctl__debug_phxbos_flush_bytes);
+         sysctl_register_oid(&sysctl__debug_phx_hang_ms);
+         sysctl_register_oid(&sysctl__debug_phx_hang_kills);
++        sysctl_register_oid(&sysctl__debug_phx_maps_used);
++        sysctl_register_oid(&sysctl__debug_phx_maps_peak);
++        sysctl_register_oid(&sysctl__debug_phx_bos_used);
++        sysctl_register_oid(&sysctl__debug_phx_bos_peak);
++        sysctl_register_oid(&sysctl__debug_phx_host_used);
++        sysctl_register_oid(&sysctl__debug_phx_host_peak);
++        sysctl_register_oid(&sysctl__debug_phx_refuse_map_full);
++        sysctl_register_oid(&sysctl__debug_phx_refuse_bo_full);
++        sysctl_register_oid(&sysctl__debug_phx_refuse_host_cap);
++        sysctl_register_oid(&sysctl__debug_phx_refuse_host_full);
+         sysctl_register_oid(&sysctl__debug_phx_mmflush_all);
+         sysctl_register_oid(&sysctl__debug_phx_wait_us);
+         if (!gWaitLock)
+@@ -2559,8 +2619,18 @@
+     if (!bos)
+         return;
+     for (uint32_t h = 1; h < PHXN_MAX_BOS; h++)
+-        if (bos[h].md)
++        if (bos[h].md) {
++            phxStat(&gBosUsed, -1, nullptr);
++            if (bos[h].host)
++                phxStat(&gHostUsed, -(SInt64)bos[h].size, nullptr);
+             boRelease(bos[h]);
++        }
++    if (maps)
++        for (int i = 0; i < kMaxMaps; i++)
++            if (maps[i].used) {
++                maps[i].used = false;
++                phxStat(&gMapsUsed, -1, nullptr);
++            }
+ }
+
+ IOReturn IOAccelPhxNativeClient::clientClose() {
+@@ -2778,11 +2848,20 @@
+             bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+             pool = &hiUsed;
+         } else {
++            static unsigned said; if (said++ < 24)
++                IOLog("PhxBringup: BO refuse VRAM %llu MB: vis %llu/%llu MB, hi %llu/%llu MB, flags 0x%llx\n",
++                      (unsigned long long)(size >> 20), (unsigned long long)(visUsed >> 20), (unsigned long long)(kVisTotal >> 20),
++                      (unsigned long long)(hiUsed >> 20), (unsigned long long)(kHiTotal >> 20), (unsigned long long)f);
+             return kIOReturnNoMemory;
+         }
+     } else {
+-        if (size > kGttMaxBo || gttUsed + size > kGttCap)
++        if (size > kGttMaxBo || gttUsed + size > kGttCap) {
++            static unsigned said; if (said++ < 24)
++                IOLog("PhxBringup: BO refuse GTT %llu MB: gtt %llu/%llu MB, maxBo %llu MB\n",
++                      (unsigned long long)(size >> 20), (unsigned long long)(gttUsed >> 20),
++                      (unsigned long long)(kGttCap >> 20), (unsigned long long)(kGttMaxBo >> 20));
+             return kIOReturnNoMemory;
++        }
+         domain = 2;
+         bits = PHXN_PLACED_ZEROED;
+         pool = &gttUsed;
+@@ -2791,8 +2870,12 @@
+     uint32_t h = 1;
+     while (h < PHXN_MAX_BOS && bos[h].md)
+         h++;
+-    if (h >= PHXN_MAX_BOS)
++    if (h >= PHXN_MAX_BOS) {
++        OSAddAtomic64(1, &gRefuseBoFull);
++        static unsigned said; if (said++ < 24)
++            IOLog("PhxBringup: BO refuse: all %u handles in use\n", (unsigned)PHXN_MAX_BOS);
+         return kIOReturnNoResources;
++    }
+
+     // Page alignment only: the GPU maps BOs page by page, and the client picks the VA (GEMVA) with its own alignment.
+     // Handed to IOBufferMemoryDescriptor, RADV's 64 KiB..2 MiB alignment made every allocation PHYSICALLY CONTIGUOUS
+@@ -2801,11 +2884,16 @@
+     (void)align;
+     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+         kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+-    if (!md)
++    if (!md) {
++        static unsigned said; if (said++ < 24)
++            IOLog("PhxBringup: BO refuse: IOBufferMemoryDescriptor failed for %llu MB (domain %u)\n",
++                  (unsigned long long)(size >> 20), (unsigned)domain);
+         return kIOReturnNoMemory;
++    }
+     bzero(md->getBytesNoCopy(), size);
+     *pool += size;
+     bos[h] = Bo{md, size, domain, bits, static_cast<uint8_t *>(md->getBytesNoCopy()), false};
++    phxStat(&gBosUsed, 1, &gBosPeak);
+     a->scalarOutput[0] = h;
+     a->scalarOutput[1] = size;
+     a->scalarOutput[2] = domain;
+@@ -2821,10 +2909,14 @@
+     if (!b)
+         return kIOReturnNotFound;
+     for (int i = 0; i < kMaxMaps; i++)
+-        if (maps[i].used && maps[i].handle == h)
++        if (maps[i].used && maps[i].handle == h) {
+             maps[i].used = false;
+-    if (b->host)
++            phxStat(&gMapsUsed, -1, nullptr);
++        }
++    if (b->host) {
+         hostUsed -= b->size;
++        phxStat(&gHostUsed, -(SInt64)b->size, nullptr);
++    }
+     else if (b->domain == 2)
+         gttUsed -= b->size;
+     else if (b->bits & PHXN_PLACED_HI_POOL)
+@@ -2832,6 +2924,7 @@
+     else
+         visUsed -= b->size;
+     boRelease(*b);
++    phxStat(&gBosUsed, -1, nullptr);
+     return kIOReturnSuccess;
+ }
+
+@@ -2853,13 +2946,23 @@
+     const uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
+     if (!va || !size || (va & 4095) || (size & 4095) || a->scalarInput[2] || a->scalarInput[3] || !task)
+         return kIOReturnBadArgument;
+-    if (size > kHostMaxBo || hostUsed + size > kHostCap)
++    if (size > kHostMaxBo || hostUsed + size > kHostCap) {
++        OSAddAtomic64(1, &gRefuseHostCap);
++        static unsigned said; if (said++ < 24)
++            IOLog("PhxBringup: BoImportHost refuse %llu MB: host %llu/%llu MB, maxBo %llu MB\n",
++                  (unsigned long long)(size >> 20), (unsigned long long)(hostUsed >> 20),
++                  (unsigned long long)(kHostCap >> 20), (unsigned long long)(kHostMaxBo >> 20));
+         return kIOReturnNoMemory;
++    }
+     uint32_t h = 1;
+     while (h < PHXN_MAX_BOS && bos[h].md)
+         h++;
+-    if (h >= PHXN_MAX_BOS)
++    if (h >= PHXN_MAX_BOS) {
++        OSAddAtomic64(1, &gRefuseHostFull);
++        static unsigned said; if (said++ < 24)
++            IOLog("PhxBringup: BoImportHost refuse: all %u handles in use\n", (unsigned)PHXN_MAX_BOS);
+         return kIOReturnNoResources;
++    }
+     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, task);
+     if (!md)
+         return kIOReturnNoMemory;
+@@ -2870,6 +2973,8 @@
+     }
+     hostUsed += size;
+     bos[h] = Bo{md, size, 2, 0, nullptr, true};
++    phxStat(&gBosUsed, 1, &gBosPeak);
++    phxStat(&gHostUsed, (SInt64)size, &gHostPeak);
+     a->scalarOutput[0] = h;
+     a->scalarOutput[1] = size;
+     a->scalarOutput[2] = 0;
+@@ -2914,13 +3019,20 @@
+             if (va < maps[i].va + maps[i].size && maps[i].va < va + v->map_size)
+                 return kIOReturnBadArgument;
+         }
+-        if (freei < 0)
++        if (freei < 0) {
++            OSAddAtomic64(1, &gRefuseMapFull);
++            static unsigned said; if (said++ < 24)
++                IOLog("PhxBringup: GemVa MAP refuse: all %d map slots in use (va 0x%llx +%llu KB, handle %u)\n",
++                      kMaxMaps, (unsigned long long)va, (unsigned long long)(v->map_size >> 10), v->handle);
+             return kIOReturnNoMemory;
++        }
+         maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags};
++        phxStat(&gMapsUsed, 1, &gMapsPeak);
+         if (owner->gpuReady()) {
+             const IOReturn r = ensureVmid() ? owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size) : kIOReturnNoResources;
+             if (r != kIOReturnSuccess) {
+                 maps[freei].used = false;
++                phxStat(&gMapsUsed, -1, nullptr);
+                 return r;
+             }
+         }
+@@ -2929,6 +3041,7 @@
+     for (int i = 0; i < kMaxMaps; i++) {
+         if (maps[i].used && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
+             maps[i].used = false;
++            phxStat(&gMapsUsed, -1, nullptr);
+             if (vmid)
+                 owner->vmUnmap(vmid, va, v->map_size);
+             return kIOReturnSuccess;

@@ -1,0 +1,39 @@
+diff --git a/video/vtcheck.sh b/video/vtcheck.sh
+index 1891269..9f1691d 100644
+--- a/video/vtcheck.sh
++++ b/video/vtcheck.sh
+@@ -10,12 +10,15 @@
+ # (the md5 covers the same bytes vtdec_test hashes: Y rows, then interleaved CbCr rows, visible width only),
+ # or lines "<frame> <md5>" in presentation order. 8-bit clips only (vtdec_test hashes x420 with two bytes per sample).
+ # A long clip matters: the fence race fixed in PhxBringup build 47 never showed on clips of a few hundred frames.
+-set -eu
++set -euo pipefail
+ [ $# -ge 3 ] || { echo "usage: vtcheck.sh <clip> <frames> <reference> [rounds]"; exit 2; }
+ HERE=$(cd "$(dirname "$0")" && pwd); O=${OUT:-$HERE/out}; B=$O/decoder
+ # the RADV build next to the decoder in out/, unless PHXDEC_ICD names another (install.sh puts it into PhxGPU/nvmtl)
+ export PHXDEC_ICD=${PHXDEC_ICD:-$O/libvulkan_radeon_vcn.dylib}
+ CLIP=$1; N=$2; REF=$3; ROUNDS=${4:-1}
++[[ $N =~ ^[1-9][0-9]*$ && $ROUNDS =~ ^[1-9][0-9]*$ ]] ||
++  { echo "frames and rounds must be positive integers" >&2; exit 2; }
++rc=0
+ for r in $(seq 1 "$ROUNDS"); do
+ "$B/vtdec_test" "$CLIP" "$N" "$B/libphxdec_hevc.dylib" 2>/dev/null | perl -MTime::HiRes=time -MPOSIX -e '
+   open(R, $ARGV[0]) or die "reference: $!"; my $i = 0;
+@@ -23,7 +26,7 @@ for r in $(seq 1 "$ROUNDS"); do
+     if (/^\s*\d+,\s*-?\d+,\s*-?\d+,\s*\d+,\s*\d+,\s*([0-9a-f]{32})/) { $ref[$i++] = $1 }   # framemd5
+     elsif (/^(\d+)\s+([0-9a-f]{32})/) { $ref[$1] = $2 } }
+   # VideoToolbox hands frames over in decode order; the reference is in presentation order: compare by PTS rank
+-  $l = $t0 = time; $| = 1;
++  $l = $t0 = time; $| = 1; $n = 0;
+   while (<STDIN>) { $t = time; next unless /^frame (\d+) pts (-?\d+).*md5 (\S+)/; $n++;
+     if ($t - $l > 0.3 && $1 > 0) { $gaps++; push @g, sprintf("%d(%.1fs)", $1, $t - $l) } $l = $t;
+     push @fr, [$2, $3] }
+@@ -35,6 +38,6 @@ for r in $(seq 1 "$ROUNDS"); do
+   printf("%s round %d: %d frames (reference %d) in %.0f s; wrong frames %d in %d runs%s; gaps %d%s\n",
+          strftime("%T", localtime(time)), $ARGV[1], $n, scalar(@ref), time - $t0, $bad, scalar(@o), @o ? " (@o)" : "",
+          $gaps, @g ? " (@g)" : "");
+-  exit($bad || !$n ? 1 : 0);' "$REF" "$r" || rc=1
++  exit($bad || $n != $ARGV[2] || $n != scalar(@ref) ? 1 : 0);' "$REF" "$r" "$N" || rc=1
+ done
+-exit ${rc:-0}
++exit "$rc"

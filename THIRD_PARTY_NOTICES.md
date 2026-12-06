@@ -5,7 +5,9 @@ This snapshot bundles third-party binaries for reproducibility. All rights remai
 | Component | Author / source | License |
 |---|---|---|
 | OpenCore, Lilu, VirtualSMC, AppleALC, RestrictEvents, WhateverGreen deps | Acidanthera | BSD-3-Clause |
-| nullarc (PhxBringup/PhxAccel/NVMTL, Mesa RADV nvmtl) | luuumi-dev/nullarc | PolyForm-Noncommercial-1.0.0 (see nullarc LICENSES) |
+| nullarc PhxBringup, including the VCN 4.0.2 port | luuumi-dev/nullarc, QiRanChenk/nullarc, Vermilion contributors | [MIT](LICENSES/nullarc-MIT.txt) |
+| NullARC PhxAccel and NVMTL | luuumi-dev/nullarc | PolyForm-Noncommercial-1.0.0 (see nullarc LICENSES) |
+| Mesa RADV for NullARC | Mesa and nullarc contributors | MIT |
 | hibernate-resume branch, WujieSleepPolicy, phxwake origin | QiRanChenk/nullarc / MECHREVO-WUJIE15XA | per repo |
 | HDMI main-head EDID / backlight / VRAM-pool fixes | pcdgck/gem12-tahoe-hackintosh | MIT (docs/config) |
 | vbl-timing / dbuf patch | izerok/k8-tahoe-hackintosh | per repo |
@@ -27,4 +29,7 @@ See [the hardware notes](docs/NOTES.md) for provenance. The
 [AuBox framebuffer patch](patches/phxaccel-aubox-display.patch) applies to the
 reference PhxAccel source at commit `1870c02` and is distributed under the
 same PhxAccel license.
+The [VCN notes](docs/VCN.md) pin the PhxBringup source and record the
+AuBox patches. The VCN verification script changes are MIT, with upstream
+copyright held by QiRanChenk.
 No Apple copyrighted material is included.

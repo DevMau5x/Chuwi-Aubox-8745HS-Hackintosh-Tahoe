@@ -41,6 +41,12 @@ The 4K144 startup switch was verified after reboot. The service also restored 4K
 
 On the full-size DisplayPort output, “Looks like 1920 × 1080” is HiDPI scaling of the 4K signal. The ARZOPA USB-C output has a native 1920 × 1080 mode with 60 Hz and 144 Hz options.
 
+The included EFI now uses PhxBringup build 47 from the NullARC VCN branch.
+On the reference AuBox, the owner reported significantly smoother desktop
+motion after upgrading from build 34. Metal and 4K144 were verified after
+reboot. Occasional short streaks of colored pixels remain under investigation.
+See [build provenance and validation](docs/VCN.md).
+
 ## Limitations
 
 | Feature | Status |
@@ -51,7 +57,7 @@ On the full-size DisplayPort output, “Looks like 1920 × 1080” is HiDPI scal
 | USB-C file transfers | External-drive file copies remain untested |
 | USB audio compatibility | The xHCI fix is verified on the AuBox with Tahoe build `25G342` and the ADAM Audio D3V. Other speakers and macOS builds need testing |
 | Wi-Fi WPA3 and AirDrop | WPA3-only join unverified. AirDrop is unavailable in this configuration |
-| Hardware video decoding | VCN unavailable |
+| Hardware video decoding | VCN-capable kernel driver included. VCN bring-up and hardware decoding on the AuBox are still pending |
 | Display power cycling | Repeated off/on cycles can crash WindowServer. See the sleep notes for the workaround |
 
 ## Bluetooth on macOS Tahoe
