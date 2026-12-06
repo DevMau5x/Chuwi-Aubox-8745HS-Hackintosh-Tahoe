@@ -6,6 +6,8 @@ This EFI required a lot of dedication and time on my end. The result is a Mac Mi
 
 OpenCore configuration for the **Chuwi AuBox Ryzen 7 8745HS** with Radeon 780M graphics, tested on **macOS Tahoe 26.7.3**. The nullarc graphics driver is alpha.
 
+<img src="images/DSC04082.JPG" alt="Chuwi AuBox Hackintosh setup" width="640">
+
 ## Setup
 
 Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer to **8 GB**, generate your own `MacPro7,1` SMBIOS values, and keep OpenCore’s output resolution at `Max`. Use **full-size DisplayPort** for 4K60 at boot. The tested AOC U27G4R supports an opt-in [4K144 desktop mode](docs/DP144.md).
