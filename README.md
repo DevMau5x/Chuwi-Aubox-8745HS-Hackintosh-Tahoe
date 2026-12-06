@@ -8,7 +8,7 @@ OpenCore configuration for the **Chuwi AuBox Ryzen 7 8745HS** with Radeon 780M g
 
 ## Setup
 
-Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer to **8 GB**, generate your own `MacPro7,1` SMBIOS values, and keep OpenCore’s output resolution at `Max`. Use **full-size DisplayPort** for 4K at 60 Hz.
+Follow the [installation guide](docs/INSTALL.md). Set the BIOS UMA frame buffer to **8 GB**, generate your own `MacPro7,1` SMBIOS values, and keep OpenCore’s output resolution at `Max`. Use **full-size DisplayPort** for 4K60 at boot. The tested AOC U27G4R supports an opt-in [4K144 desktop mode](docs/DP144.md).
 
 The GitHub EFI is ready for installation over Ethernet after you set SMBIOS.
 It includes the Bluetooth configuration for the stock Realtek card.
@@ -27,7 +27,7 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | Feature | Status |
 | --- | --- |
 | Radeon 780M graphics | Metal acceleration through nullarc |
-| Full-size DisplayPort only | 4K at 60 Hz with HiDPI |
+| Full-size DisplayPort only | 4K60 with HiDPI at boot. Opt-in 4K144 with DSC on the tested AOC U27G4R |
 | ARZOPA USB-C only | Automatic 1920×1080 at 144 Hz with Metal. Guarded fast switch verified about 27–31 seconds after cold boot |
 | DisplayPort and ARZOPA USB-C | Extended desktop at 4K60 and 1080p144 on the reference setup |
 | Ethernet | Both RTL8125 ports |

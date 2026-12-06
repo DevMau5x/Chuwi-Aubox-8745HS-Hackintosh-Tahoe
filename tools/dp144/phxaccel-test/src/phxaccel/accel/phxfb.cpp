@@ -1,0 +1,1539 @@
+// PhxFB: the 780M's display as an IOFramebuffer that PhxAccel (NMXAccel) composites for WindowServer.
+// Like NullMoth's NMIntelFB (phase 1), it takes over the mode the firmware (GOP) already lit, at boot in place of the
+// firmware framebuffer (IONDRV), and writes nothing to the display engine: the scan-out surface is the boot console's
+// (IOPlatformExpert::getConsoleInfo), the accelerator's display pipe copies each finished frame into a write-combined CPU
+// mapping of it, and a timer at the panel's refresh (measured on the display engine, measureRefresh) stands in for the VBL
+// interrupt WindowServer paces an accelerated display on.
+#include <IOKit/IOLib.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IODisplay.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread_call.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IORangeAllocator.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
+#include <libkern/OSAtomic.h>
+#include <sys/sysctl.h>
+#include "nvrm_vram_abi.h"
+#include "nvrm_gpuva_abi.h"
+#include "../../amd/phx_dp144_scanout.h"
+
+void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
+void phxAgdcRemove();
+void phxHoldInit(IOService *fb, unsigned bootHoldSec);   // phxagdc.cpp: debug.phxfb_hold keeps this framebuffer (and so the GPU) busy
+
+#define PFBLOG(fmt, ...) IOLog("PhxFB: " fmt "\n", ##__VA_ARGS__)
+
+static int gAlias = 1;
+static bool gAliasSysctl;
+SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 0,
+           "1 = frames are copied into the scan-out through its system-RAM address (the carve-out), 0 = through the GPU's BAR");
+
+// The VBL tick. XNU's timer coalescing moves a kernel deadline by up to an eighth of its delay, at most 1 ms, so a
+// 120 Hz tick could land anywhere in the first millisecond after the vblank it stands for. The system-critical urgency
+// that is never moved is not exported to kexts (thread_call_enter_delayed_with_leeway), so the tick is armed 1.5 ms
+// early and re-armed for its deadline from there, each stage with an eighth of the previous slop, until less than
+// 50 us remain (debug.phxfb_vbl_staged, 0 = one plain deadline). The lateness of each tick is summed for the
+// measurements, and nvrm-accel.cpp times its presents against the last tick (gPhxVblLastAbs, gPhxFrameAbs).
+static int gVblStaged = 1;
+static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax;
+// Per head (IOFBDependentIndex; the accelerator has room for five): the panel is head 0, the HDMI port head 1.
+enum { kPhxHeads = 5 };
+uint64_t gPhxVblLastAbs[kPhxHeads], gPhxFrameAbs[kPhxHeads];
+volatile uint64_t gPhxVblSeq[kPhxHeads];   // ticks so far, counted before the handlers run: the display pipe completes on the next one
+SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_staged, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblStaged, 0,
+           "1 = the VBL tick is armed early and re-armed until its deadline (little coalescing slop), 0 = one plain deadline");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblN, "VBL ticks fired");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_sum, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsSum, "microseconds the VBL ticks fired past their deadlines, summed");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_max, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsMax, "the latest VBL tick, microseconds past its deadline (writable: 0 restarts it)");
+static int gTiming = 1;
+SYSCTL_INT(_debug, OID_AUTO, phxfb_timing, CTLFLAG_RW | CTLFLAG_LOCKED, &gTiming, 0,
+           "1 = publish the panel's detailed timing (CoreVideo gets the real refresh), 0 = none");
+static int gDbuf = 0;
+static int gDbufOffMb = 512;
+static int gDbufState = 0;
+static int gDbufWaitMaxUs = 0;
+static SInt64 gDbufFlips, gDbufWaits, gDbufWaitTimeouts, gDbufHomes, gDbufAdopted;
+static uint64_t gDbufTrialEnd = 0;
+static volatile SInt32 gDbufGen = 0;
+static int phxfb_dbuf_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gDbuf;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0) return EINVAL;
+    if (v > 1) {
+        uint64_t d = 0; clock_interval_to_deadline((uint32_t)(v > 3600 ? 3600 : v), kSecondScale, &d);
+        gDbufTrialEnd = d;
+    } else gDbufTrialEnd = 0;
+    gDbuf = v;
+    OSIncrementAtomic(&gDbufGen);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_dbuf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxfb_dbuf_sysctl, "I",
+            "double-buffered scan-out: 0 off, 1 on, N>1 on for N seconds then back to one surface");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_dbuf_off_mb, CTLFLAG_RW | CTLFLAG_LOCKED, &gDbufOffMb, 0,
+           "carve-out offset of the second scan-out surface in MiB (read when double buffering starts)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_dbuf_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufState, 0,
+           "1 active, 0 not started, <0 refused: -1 no MMIO, -2 no carve-out info/alias, -3 HUBP address, -4 pitch, -5 FB window, "
+           "-6 system aperture, -7 map, -8 update lock, -9 carve-out too small, -10 HUBP reprogrammed by someone else, -11 tiled");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_dbuf_wait_max_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gDbufWaitMaxUs, 0,
+           "longest wait for the previous flip to latch, us");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufFlips, "frames flipped to the panel");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufWaits, "frames that waited for the previous flip to latch");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_wait_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufWaitTimeouts, "waits that gave up (frame dropped)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_homes, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufHomes, "returns to the firmware's surface");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_dbuf_adopted, CTLFLAG_RD | CTLFLAG_LOCKED, &gDbufAdopted, "times HUBP was found on the other surface and followed");
+
+static void phxNtCopy(void *dst, const void *src, uint64_t bytes)
+{
+    const volatile uint64_t *s = (const volatile uint64_t *)src;
+    uint64_t *d = (uint64_t *)dst;
+    for (uint64_t i = 0, n = bytes / 8; i < n; i++) __asm__ __volatile__("movnti %1, %0" : "=m"(d[i]) : "r"((uint64_t)s[i]));
+    __asm__ __volatile__("sfence" ::: "memory");
+}
+
+static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
+                                              &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
+                                              &sysctl__debug_phxfb_timing,
+                                              &sysctl__debug_phxfb_dbuf, &sysctl__debug_phxfb_dbuf_off_mb, &sysctl__debug_phxfb_dbuf_state,
+                                              &sysctl__debug_phxfb_dbuf_wait_max_us, &sysctl__debug_phxfb_dbuf_flips,
+                                              &sysctl__debug_phxfb_dbuf_waits, &sysctl__debug_phxfb_dbuf_wait_timeouts,
+                                              &sysctl__debug_phxfb_dbuf_homes, &sysctl__debug_phxfb_dbuf_adopted };
+
+// The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
+// GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
+// Linux's panel_cntl does without DMUB: lock the group, write the active count, unlock, wait for the pending update.
+// tools/phxctl/phxbl does the same from user space. -phxbloff leaves the panel without a brightness control.
+enum : uint32_t { kBlCntl = 0x34c0 + 0x2f19, kBlPeriod = 0x34c0 + 0x2f1b, kBlLock = 0x34c0 + 0x2f1c };
+// The firmware runs both PWM generators, PWRSEQ0 and PWRSEQ1 (+0x6c), at full duty, and PWRSEQ0 alone left the panel's
+// brightness as it was (2026-10-25: eDP DPCD 0x721 says the panel follows its PWM pin): both get the level.
+static constexpr uint32_t kBlSeqs[] = { 0, 0x2f85 - 0x2f19 };
+static constexpr uint32_t kBlMax = 1024;   // the brightness parameter's range
+class PhxAMDFB;
+static IOService *phxBacklightCreate(PhxAMDFB *fb);
+
+// The second head (boot-arg phxfb2=1): the HDMI port, display pipe 1 of the DCN. The kext writes no display register
+// for it either: a user-space tool lights the port (DMUB firmware, pixel clock, OTG1, DIG1, HUBP1 scanning this head's
+// buffer) and then tells the framebuffer the mode and the monitor's EDID through debug.phxfb1_config; the framebuffer
+// reports the connection to IOGraphics (connect interrupt), and WindowServer's frames are copied into the buffer as on
+// the panel. Its scan-out is a fixed part of the GPU's VRAM that nothing else uses on this machine (the panel's frame
+// sits at 0, the firmware and bring-up areas end below 0x5000000).
+static constexpr uint64_t kHead1VramOff = 0x6000000, kHead1VramBytes = 16ull << 20;
+struct PhxFB1Config {
+    uint32_t version;          // 1
+    uint32_t online;           // 1 = a monitor is lit with the mode below, 0 = nothing connected
+    uint32_t width, height, pitchPixels, refreshMilliHz;
+    uint32_t pixelClockKHz, hTotal, hSyncStart, hSyncEnd, vTotal, vSyncStart, vSyncEnd;
+    uint32_t syncFlags;        // bit 0 = positive hsync, bit 1 = positive vsync
+    uint32_t edidLen;          // 0, or a multiple of 128
+    uint8_t  edid[1024];
+};
+
+// The class name carries "AMD": CoreDisplay tells the GPU vendor from the framebuffer's class name (Intel, AMD, NVDA,
+// AppleParavirt), and for any other name it turns IOPresentment off, which left the panel on the software compositor
+// with the Metal compositor up for the accelerator (GetGPUVendorForFramebufferService -> 1, 2026-10-20).
+class PhxAMDFB : public IOFramebuffer {
+    OSDeclareDefaultStructors(PhxAMDFB)
+    IOPCIDevice *fPCI = nullptr;
+    IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the scan-out surface through the BAR
+    // The same surface through its system-RAM address: the 780M's VRAM is a carve-out of system memory, and amdgpu maps
+    // it there on APUs rather than through the BAR. Through the BAR a 2560x1600 frame took ~110 ms to copy (~7 fps, the
+    // whole desktop lagged, 2026-10-20). This view comes out write-back although it asks for write-combined (frames
+    // copied with plain stores stayed in the CPU cache: stripes), so the display pipe writes it with non-temporal stores.
+    IOMemoryMap *fAliasMap = nullptr;
+    IOMemoryMap *fMmio = nullptr;      // BAR5, for the backlight PWM
+    IOService *fBacklight = nullptr;   // the brightness parameter handler, named "backlight"
+    unsigned fAliasTries = 0;
+    volatile UInt32 fAliasBusy = 0;
+    struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
+    Irq fVbl[4], fConnect;   // IOFramebuffer itself and, when it asks, IOAccelDisplayPipe each register a VBL handler
+    unsigned fHead = 0;                // 0 = the panel, 1 = the HDMI port
+    PhxAMDFB *fSecond = nullptr;       // head 0 keeps the head it created
+    bool fFirmwareDp = false;
+    bool fFirmwareUsbC = false;
+    bool fPrimaryConnected = true;
+    unsigned fDpMisses = 0;
+    thread_call_t fDpMonitor = nullptr;
+    static constexpr uint32_t kDpHpd = 0x53dc, kUsbCHpd = 0x53ec;
+    static constexpr uint32_t kHpdSense = 0x02;
+
+    bool connected() const {
+        return fHead ? fOnline : __atomic_load_n(&fPrimaryConnected, __ATOMIC_ACQUIRE);
+    }
+
+    void signalConnectionChange() {
+        const auto proc = __atomic_load_n(&fConnect.proc, __ATOMIC_ACQUIRE);
+        if (proc) proc(fConnect.target, fConnect.ref);
+    }
+
+    void scheduleDpMonitor() {
+        uint64_t deadline;
+        clock_interval_to_deadline(150, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(fDpMonitor, deadline);
+    }
+
+    static void pollPrimaryConnection(thread_call_param_t owner, thread_call_param_t) {
+        auto *fb = static_cast<PhxAMDFB *>(owner);
+        if (fb->fStopping) return;
+        // Leave the firmware output available unless there is a second
+        // live framebuffer with a physically connected USB-C sink.
+        const bool anotherScreen = fb->fSecond && fb->fSecond->connected() &&
+                                   (fb->mmio(kUsbCHpd) & kHpdSense);
+        const bool dpConnected = (fb->mmio(kDpHpd) & kHpdSense) != 0;
+        if (!anotherScreen || (fb->fFirmwareDp && dpConnected)) {
+            fb->fDpMisses = 0;
+        } else if (fb->fDpMisses < 3) {
+            ++fb->fDpMisses;
+        }
+        const bool online = fb->fDpMisses < 3;
+        if (online != fb->connected()) {
+            __atomic_store_n(&fb->fPrimaryConnected, online, __ATOMIC_RELEASE);
+            fb->setProperty("PhxFBOnline", online ? kOSBooleanTrue : kOSBooleanFalse);
+            PFBLOG("%s %s", fb->fFirmwareUsbC ? "USB-C firmware framebuffer" : "full-size DisplayPort",
+                   online ? "online" : "disconnected");
+            fb->signalConnectionChange();
+        }
+        if (!fb->fStopping) fb->scheduleDpMonitor();
+    }
+
+    volatile bool fOnline = true, fVblRun = false;
+    IODisplayModeID fModeID = 1;       // a new one for every mode head 1 is given
+    PhxFB1Config fCfg = {};
+    uint32_t fConnPower = 1;
+    thread_call_t fVblTimer = nullptr;
+    uint64_t fVblNext = 0;
+    volatile bool fStopping = false;
+    bool fBeside = false;   // another framebuffer (the firmware's IONDRV one) already drives this GPU: not the console
+    IOPhysicalAddress fBase = 0;
+    uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
+    static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
+    uint64_t fFrameNs = kFrameNs;
+    uint32_t fRefreshMilliHz = 60000, fHTotal = 0, fVTotal = 0;
+    bool fTimingLogged = false;
+    static constexpr unsigned kBootHoldSec = 120;   // the boot daemon releases it sooner (debug.phxfb_hold=0)
+    // The accelerator is NullMoth's, written against an NVIDIA RM: it backs each IOAccel surface with "VRAM" from the
+    // framebuffer (nvAllocVram) and a GPU address from the RM (nvGpuVaAlloc/Map). On the 780M nothing on the GPU reads
+    // those surfaces -- the display pipe copies finished frames by CPU, and RADV keeps its own GPU addresses in
+    // PhxBringup -- so VRAM here is physically contiguous system memory (the 780M has no other kind) and a GPU address
+    // is a number from a private range that never enters a page table. Without them every surface_flush WindowServer
+    // makes failed ("failed to alloc GART space"), 30 times a second, and no frame reached the panel (2026-10-20).
+    static constexpr uint64_t kVaBase = 0x100000000000ull, kVaSize = 1ull << 40, kVramCap = 3840ull << 20;
+    IORangeAllocator *fVa = nullptr;
+    volatile SInt64 fVramBytes = 0;
+    volatile SInt32 fHandles = 0;
+    unsigned fRmLogged = 0;
+    // VRAM comes from one physically contiguous pool taken at start, while memory is still unfragmented: allocated one
+    // by one, a 16 MB surface found no contiguous run hours into a session, and when WindowServer re-allocated its frame
+    // on display wake the panel kept the frame from before the display slept (2026-10-21). An allocation is a
+    // sub-descriptor of the pool (its handle); past the pool each one is contiguous memory of its own, as before.
+    static constexpr uint64_t kPoolTry[3] = { 2048ull << 20, 1024ull << 20, 512ull << 20 };
+    IOBufferMemoryDescriptor *fPool = nullptr;
+    IORangeAllocator *fPoolRange = nullptr;
+    uint8_t *fPoolKva = nullptr;
+    uint64_t fPoolPhys = 0, fPoolBytes = 0;
+
+    void poolInit() {
+        for (uint64_t bytes : kPoolTry) {
+            IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+                kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
+            if (b && b->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b);
+            if (!b) continue;
+            fPoolRange = IORangeAllocator::withRange(bytes, PAGE_SIZE, 0, IORangeAllocator::kLocking);
+            if (!fPoolRange) { b->complete(); b->release(); return; }
+            fPool = b; fPoolKva = (uint8_t *)b->getBytesNoCopy(); fPoolBytes = bytes;
+            fPoolPhys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+            PFBLOG("VRAM pool: %llu MB at phys 0x%llx", bytes >> 20, fPoolPhys);
+            return;
+        }
+        PFBLOG("VRAM pool: no contiguous run of %llu MB or less, every allocation on its own", kPoolTry[2] >> 20);
+    }
+    void poolFree() {
+        OSSafeReleaseNULL(fPoolRange);
+        if (fPool) { fPool->complete(); OSSafeReleaseNULL(fPool); }
+        fPoolKva = nullptr; fPoolPhys = fPoolBytes = 0;
+    }
+    bool poolAlloc(NVRMVramRequest *r, uint64_t bytes) {
+        IORangeScalar off = 0;
+        if (!fPoolRange || !fPoolRange->allocate(bytes, &off, PAGE_SIZE)) return false;
+        IOSubMemoryDescriptor *s = IOSubMemoryDescriptor::withSubRange(fPool, off, bytes, kIODirectionInOut);
+        if (!s) { fPoolRange->deallocate(off, bytes); return false; }
+        bzero(fPoolKva + off, bytes);
+        r->handle = s; r->kva = fPoolKva + off; r->actualSize = bytes; r->allocationCookie = 0;
+        r->phys = fPoolPhys + off;
+        return true;
+    }
+
+    IOReturn vramAlloc(NVRMVramRequest *r) {
+        if (!r || r->version != NVRM_VRAM_ABI_VERSION || !r->size) return kIOReturnBadArgument;
+        const uint64_t bytes = round_page_64(r->size);
+        if ((uint64_t)OSAddAtomic64((SInt64)bytes, &fVramBytes) + bytes > kVramCap) {
+            OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
+            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes refused, %lld already out (cap %llu)", bytes, fVramBytes, kVramCap);
+            return kIOReturnNoMemory;
+        }
+        if (poolAlloc(r, bytes)) {
+            r->mappedTotal = (uint64_t)fVramBytes;
+            if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes at phys 0x%llx from the pool (%lld out)", bytes, r->phys, fVramBytes);
+            return kIOReturnSuccess;
+        }
+        IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x0000FFFFFFFFF000ull);
+        if (b && b->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(b);
+        if (!b) {
+            OSAddAtomic64(-(SInt64)bytes, &fVramBytes);
+            if (fRmLogged++ < 16) PFBLOG("VRAM: no contiguous %llu bytes", bytes);
+            return kIOReturnNoMemory;
+        }
+        bzero(b->getBytesNoCopy(), bytes);
+        r->handle = b; r->kva = b->getBytesNoCopy(); r->actualSize = bytes; r->allocationCookie = 0;
+        r->phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        r->mappedTotal = (uint64_t)fVramBytes;
+        if (fRmLogged++ < 16) PFBLOG("VRAM: %llu bytes at phys 0x%llx (%lld out)", bytes, r->phys, fVramBytes);
+        return kIOReturnSuccess;
+    }
+    IOReturn vramFree(NVRMVramRequest *r) {
+        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+        if (IOSubMemoryDescriptor *s = OSDynamicCast(IOSubMemoryDescriptor, (OSObject *)r->handle)) {
+            const uint64_t off = (uint64_t)((uint8_t *)r->kva - fPoolKva), len = s->getLength();
+            if (!fPoolRange || (uint8_t *)r->kva < fPoolKva || off + len > fPoolBytes) return kIOReturnBadArgument;
+            OSAddAtomic64(-(SInt64)len, &fVramBytes);
+            fPoolRange->deallocate(off, len);
+            s->release();
+            return kIOReturnSuccess;
+        }
+        IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, (OSObject *)r->handle);
+        if (!b) return kIOReturnBadArgument;
+        OSAddAtomic64(-(SInt64)b->getLength(), &fVramBytes);
+        b->complete(); b->release();
+        return kIOReturnSuccess;
+    }
+    IOReturn rmCall(const OSSymbol *fn, void *p1) {
+        if (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
+            NVRMRmHandles *h = (NVRMRmHandles *)p1;
+            if (!h || h->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
+            h->kapiDevice = this; h->hClient = 0x50480001; h->hDevice = 0x50480002; h->hSubDevice = 0x50480003;
+            return kIOReturnSuccess;
+        }
+        NVRMGpuVaRequest *g = (NVRMGpuVaRequest *)p1;
+        if (!g || g->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
+        if (fn->isEqualTo(NVRM_GPUVA_FN_ALLOC)) {
+            const uint64_t len = round_page_64(g->size);
+            uint64_t align = g->align > PAGE_SIZE ? g->align : PAGE_SIZE;
+            if (align & (align - 1)) align = PAGE_SIZE;
+            IORangeScalar off = 0;
+            if (!fVa || !len || !fVa->allocate(len, &off, align)) { g->status = 1; return kIOReturnNoSpace; }
+            g->gpuva = kVaBase + off; g->hVirt = (unsigned)OSIncrementAtomic(&fHandles) + 1; g->status = 0;
+            return kIOReturnSuccess;
+        }
+        if (fn->isEqualTo(NVRM_GPUVA_FN_MAP)) {   // nothing to map: no GPU work reaches these surfaces
+            g->hMemory = (unsigned)OSIncrementAtomic(&fHandles) + 1; g->status = 0;
+            return kIOReturnSuccess;
+        }
+        if (fn->isEqualTo(NVRM_GPUVA_FN_FREE)) {
+            if (!(g->flags & NVRM_GPUVA_FLAG_UNMAP_ONLY) && fVa && g->gpuva >= kVaBase && g->gpuva - kVaBase < kVaSize)
+                fVa->deallocate(g->gpuva - kVaBase, round_page_64(g->size));
+            g->status = 0;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
+    }
+
+    static void vblFire(thread_call_param_t p0, thread_call_param_t) {
+        PhxAMDFB *me = (PhxAMDFB *)p0;
+        if (me->fStopping || !me->fVblRun) return;
+        const unsigned hd = me->fHead;
+        const uint64_t at = mach_absolute_time(), due = me->fVblNext;
+        uint64_t near; nanoseconds_to_absolutetime(50000, &near);
+        if (gVblStaged && due > at + near) { thread_call_enter_delayed(me->fVblTimer, due); return; }   // an early stage
+        if (!hd && due && at > due) {
+            uint64_t ns; absolutetime_to_nanoseconds(at - due, &ns);
+            const SInt64 us = (SInt64)(ns / 1000);
+            OSAddAtomic64(us, &gVblLateUsSum);
+            if (us > gVblLateUsMax) gVblLateUsMax = us;
+        }
+        if (!hd) OSAddAtomic64(1, &gVblN);
+        gPhxVblLastAbs[hd] = due ? due : at;   // the vblank this tick stands for
+        __atomic_add_fetch(&gPhxVblSeq[hd], 1, __ATOMIC_RELEASE);
+        for (const Irq &q : me->fVbl) {
+            const IOFBInterruptProc proc = __atomic_load_n(&q.proc, __ATOMIC_ACQUIRE);
+            if (proc) proc(q.target, q.ref);
+        }
+        uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+        const uint64_t now = mach_absolute_time();
+        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
+        thread_call_enter_delayed(me->fVblTimer, gVblStaged ? me->fVblNext - lead : me->fVblNext);
+    }
+
+    void vblStart() {
+        if (!fVblTimer) return;
+        nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs[fHead]);
+        uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d);
+        fVblNext = d; fVblRun = true;
+        thread_call_enter_delayed(fVblTimer, d);
+    }
+    void vblStop() {
+        fVblRun = false;
+        if (fVblTimer) thread_call_cancel(fVblTimer);
+        gPhxFrameAbs[fHead] = 0;   // the display pipe then completes its transactions at once
+    }
+    void publishMode() {
+        setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's timing reads these
+        setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
+        if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }
+        if (fHead) {
+            setProperty("PhxFBVramOffset", kHead1VramOff, 64); setProperty("PhxFBPitchPixels", fRowBytes / 4, 32);
+            setProperty("PhxFBOnline", fOnline ? kOSBooleanTrue : kOSBooleanFalse);
+        }
+    }
+    bool startSecond(IOService *provider);
+    bool tryUsbCPrimaryMode();
+
+    // The firmware lit the panel at its native refresh, which the VBL timer and the mode must report: they said 60 Hz while
+    // the panel scanned at 120 (OTG frame counter: 392 frames in 3.28 s), and WindowServer composited at 60 fps (2026-10-20).
+    // Read-only: OTG0's H/V totals (DCN 3.1.4: segment 2 base 0x34c0 + 0x1b2a / 0x1b2f) and its frame counter (+0x1b4c)
+    // over ~200 ms, snapped to a standard rate when within 2 %.
+    void measureRefresh() {
+        IOMemoryMap *mm = fPCI ? fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
+        if (!mm || mm->getLength() < 0x5100u * 4) { OSSafeReleaseNULL(mm); PFBLOG("refresh: no MMIO view, 60 Hz assumed"); return; }
+        volatile uint32_t *r = (volatile uint32_t *)mm->getVirtualAddress();
+        const uint32_t ctl = r[0x34c0 + 0x1b41], ht = r[0x34c0 + 0x1b2a] + 1, vt = r[0x34c0 + 0x1b2f] + 1;
+        const uint32_t c0 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t0 = mach_absolute_time();
+        IOSleep(200);
+        const uint32_t c1 = r[0x34c0 + 0x1b4c] & 0xffffff; const uint64_t t1 = mach_absolute_time();
+        mm->release();
+        uint64_t ns; absolutetime_to_nanoseconds(t1 - t0, &ns);
+        const uint32_t frames = (c1 - c0) & 0xffffff;
+        if (!(ctl & 1) || !ns || frames < 4 || ht < 100 || vt < 100) { PFBLOG("refresh: OTG0 not running (ctl 0x%x, %u frames), 60 Hz assumed", ctl, frames); return; }
+        uint32_t mhz = (uint32_t)(((uint64_t)frames * 1000000000000ull) / ns);
+        static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 90000, 100000, 120000, 144000, 165000, 240000 };
+        for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
+        if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
+        fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
+        fFrameNs = 1000000000000ull / mhz;
+        PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
+    }
+
+public:
+    void setHead(unsigned h, IOPhysicalAddress base) { fHead = h; fBase = base; }
+    unsigned head() const { return fHead; }
+    uint32_t primaryRefreshHz() const { return fRefreshMilliHz / 1000; }
+    IOReturn adoptPrimaryDpMode(uint32_t refreshHz) {
+        if (refreshHz != 0 && refreshHz != 60 && refreshHz != 144) return kIOReturnBadArgument;
+        if (fHead || fStopping || !fFirmwareDp || !fMmio || !fDbufLock || fWidth != 3840 || fHeight != 2160 ||
+            fMmio->getLength() < (phxdp::scanout::kLastRegister + 1) * 4u) return kIOReturnNotReady;
+
+        const bool split = refreshHz == 144;
+        const uint32_t hTotal = split ? 4160 : 4000;
+        IOLockLock(fDbufLock);
+        if (!refreshHz) {
+            const bool homed = !gDbuf && dbufHome("DisplayPort mode transition");
+            IOLockUnlock(fDbufLock);
+            return homed ? kIOReturnSuccess : kIOReturnBusy;
+        }
+        const bool hardwareReady = (mmio(0x56cc) & 0x10001) == 0x10001 &&
+            mmio(0x4fea) + 1 == hTotal && mmio(0x4fef) + 1 == 2222 &&
+            (mmio(kDpHpd) & kHpdSense) && !(mmio(0x5872) & 1);
+        const bool correctPipes = split
+            ? phxdp::scanout::splitActive(scanoutIo(), fRowBytes / 4) &&
+              !(mmio(0x4d14) & 1) && !(mmio(0x4e22) & 1)
+            : mmio(phxdp::scanout::kOdmSources) == 0xfff00000 && !(mmio(0x5712) & 1);
+        if (!hardwareReady || !correctPipes || fDbufOn ||
+            (split && phxdp::scanout::splitFlipPending(scanoutIo()))) {
+            IOLockUnlock(fDbufLock);
+            return kIOReturnNotReady;
+        }
+        if (fSplitScanout == split && fRefreshMilliHz == refreshHz * 1000) {
+            IOLockUnlock(fDbufLock);
+            return kIOReturnSuccess;
+        }
+        const bool restartVbl = fVblRun;
+        vblStop();
+        fSplitScanout = split;
+        fRefreshMilliHz = refreshHz * 1000;
+        fHTotal = hTotal;
+        fVTotal = 2222;
+        fFrameNs = 1000000000ull / refreshHz;
+        ++fModeID;
+        IOLockUnlock(fDbufLock);
+
+        if (split) setProperty("PhxFBSplitScanout", kOSBooleanTrue);
+        else removeProperty("PhxFBSplitScanout");
+        publishMode();
+        if (restartVbl) vblStart();
+        signalConnectionChange();
+        return kIOReturnSuccess;
+    }
+    const PhxFB1Config &config() const { return fCfg; }
+    uint32_t connPower() const { return fConnPower; }
+    // debug.phxfb1_config: the mode and EDID of the monitor the tool has lit on the HDMI port, or "nothing connected"
+    IOReturn applyConfig(const PhxFB1Config &c) {
+        if (!fHead || !fSurfMap) return kIOReturnNotReady;
+        if (c.version != 1 || c.edidLen > sizeof c.edid || (c.edidLen & 127)) return kIOReturnBadArgument;
+        const uint32_t pitch = c.pitchPixels ? c.pitchPixels : c.width;
+        if (c.online && (c.width < 640 || c.height < 400 || c.width > 8192 || c.height > 8192 || pitch < c.width ||
+                         (uint64_t)pitch * 4 * c.height > kHead1VramBytes || c.refreshMilliHz < 20000 || c.refreshMilliHz > 360000 ||
+                         c.hTotal <= c.width || c.vTotal <= c.height || !c.pixelClockKHz ||
+                         c.hSyncStart < c.width || c.hSyncEnd <= c.hSyncStart || c.hSyncEnd > c.hTotal ||
+                         c.vSyncStart < c.height || c.vSyncEnd <= c.vSyncStart || c.vSyncEnd > c.vTotal))
+            return kIOReturnBadArgument;
+        if (fOnline) { fOnline = false; vblStop(); }
+        if (c.online) {
+            fCfg = c; fCfg.pitchPixels = pitch;
+            fWidth = c.width; fHeight = c.height; fRowBytes = pitch * 4;
+            fRefreshMilliHz = c.refreshMilliHz; fHTotal = c.hTotal; fVTotal = c.vTotal;
+            fFrameNs = 1000000000000ull / c.refreshMilliHz;
+            fModeID++;
+            // black until WindowServer's first frame (and not all zero: aliasMap wants to see pixels)
+            volatile uint32_t *px = (volatile uint32_t *)fSurfMap->getVirtualAddress();
+            for (uint64_t i = 0, n = (uint64_t)pitch * c.height; i < n; i++) px[i] = 0xff000000u;
+            fOnline = true;
+            vblStart();
+        } else fCfg.online = 0;
+        publishMode();
+        PFBLOG("head 1: %s (%ux%u pitch %u, %u mHz, mode id %d, EDID %u bytes)", fOnline ? "online" : "offline", fWidth, fHeight,
+               fRowBytes / 4, fRefreshMilliHz, (int)fModeID, fCfg.edidLen);
+        signalConnectionChange();
+        return kIOReturnSuccess;
+    }
+    bool hasDDCConnect(IOIndex) override { return fHead && fOnline && fCfg.edidLen >= 128; }
+    IOReturn getDDCBlock(IOIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits, UInt8 *data, IOByteCount *length) override {
+        if (!fHead || !fOnline || blockType != kIODDCBlockTypeEDID || !data || !length || blockNumber < 1 ||
+            blockNumber > fCfg.edidLen / 128u) return kIOReturnUnsupported;
+        const IOByteCount n = *length < 128 ? *length : 128;
+        memcpy(data, fCfg.edid + (blockNumber - 1) * 128u, n); *length = n;
+        return kIOReturnSuccess;
+    }
+    // the backlight as 0..kBlMax of full duty; false without a running PWM
+    bool backlightRead(uint32_t *level) {
+        if (!fMmio || !level) return false;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        const uint32_t pc = r[kBlPeriod], period = pc & 0xffff, bits = (pc >> 16) & 0xf, cntl = r[kBlCntl];
+        const uint64_t full = bits ? ((uint64_t)0x10000 * period) >> bits : 0;
+        if (!full || !(cntl >> 31)) return false;
+        const uint64_t l = (uint64_t)(cntl & 0xffff) * kBlMax / full;
+        *level = l > kBlMax ? kBlMax : (uint32_t)l;
+        return true;
+    }
+    // level 0 is dark, as on a MacBook: AppleBacklightDisplay puts the panel to sleep with brightness 0
+    bool backlightWrite(uint32_t level) {
+        if (!fMmio) return false;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        if (level > kBlMax) level = kBlMax;
+        uint64_t frac = (uint64_t)level * 0x10000 / kBlMax;   // 16.16
+        if (level && frac < 0x10000 / 100) frac = 0x10000 / 100;   // above dark, at least 1 % of full duty
+        bool any = false;
+        for (uint32_t q : kBlSeqs) {
+            const uint32_t pc = r[kBlPeriod + q], period = pc & 0xffff, bits = (pc >> 16) & 0xf;
+            if (!period || !bits || !(r[kBlCntl + q] >> 31)) continue;
+            const uint64_t duty = frac * period;
+            uint32_t cnt = (uint32_t)((duty >> bits) & 0xffff) + (uint32_t)((duty >> (bits - 1)) & 1);
+            if (cnt > 0xffff) cnt = 0xffff;
+            r[kBlLock + q] = r[kBlLock + q] | 0x80000000u | 1u;                 // IGNORE_MASTER_LOCK_EN, REG_LOCK
+            r[kBlCntl + q] = (r[kBlCntl + q] & ~0xffffu) | cnt;                 // BL_ACTIVE_INT_FRAC_CNT
+            r[kBlLock + q] = (r[kBlLock + q] | 0x80000000u) & ~1u;
+            for (int i = 0; i < 100 && (r[kBlLock + q] & 0x100); i++) IODelay(100);   // REG_UPDATE_PENDING
+            any = true;
+        }
+        return any;
+    }
+    // Display sleep left the backlight lit over a black or torn frame (2026-10-25). Besides brightness 0, a connection
+    // powered down goes dark and gets its level back on power-up; a brightness set while dark waits.
+    bool fBlDark = false;
+    uint32_t fBlSaved = kBlMax;
+    bool backlightSet(uint32_t level) {
+        if (fBlDark) { fBlSaved = level > kBlMax ? kBlMax : level; return true; }
+        return backlightWrite(level);
+    }
+    void displayPower(bool on) {
+        if (!fBacklight || on != fBlDark) return;
+        if (!on && !(backlightRead(&fBlSaved) && backlightWrite(0))) return;
+        fBlDark = !on;
+        if (on) backlightWrite(fBlSaved);
+        fBacklight->setProperty("PhxDark", fBlDark);
+        PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
+    }
+    bool backlightDark() const { return fBlDark; }
+    // which calls reach the panel, newest first, as the registry property PhxTrace (the brightness slider moved and no
+    // brightness parameter arrived, 2026-10-25); the log does not reach the unified log
+    char fTrace[16][48] = {}; unsigned fTraceN = 0;
+    void trace(const char *what, uint32_t a, uint64_t v) {
+        char line[48]; snprintf(line, sizeof line, "%s %c%c%c%c=0x%llx", what, (char)(a >> 24), (char)(a >> 16), (char)(a >> 8), (char)a,
+                                (unsigned long long)v);
+        if (fTraceN && !strcmp(line, fTrace[(fTraceN - 1) % 16])) return;   // repeats of the last call
+        strlcpy(fTrace[fTraceN++ % 16], line, sizeof fTrace[0]);
+        char all[16 * 48 + 16] = ""; for (unsigned i = 0; i < 16 && i < fTraceN; i++) { strlcat(all, fTrace[(fTraceN - 1 - i) % 16], sizeof all); strlcat(all, "; ", sizeof all); }
+        setProperty("PhxTrace", all);
+    }
+    // the built-in panel is a TFT: AppleBacklightDisplay then drives it (brightness, dimming), as on a MacBook
+    IOReturn getAppleSense(IOIndex idx, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
+        if (idx != 0 || !fBacklight) return kIOReturnUnsupported;
+        if (senseType) *senseType = 0;
+        if (primary) *primary = 0;
+        if (extended) *extended = 0;
+        if (displayType) *displayType = 2;   // kPanelTFTConnect (IOMacOSVideo.h, the NDRV headers)
+        return kIOReturnSuccess;
+    }
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn enableController() override { return kIOReturnSuccess; }
+    bool isConsoleDevice() override { return !fBeside; }
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
+        if (aperture != kIOFBSystemAperture) return nullptr;
+        return IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight);
+    }
+    IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
+    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    IOItemCount getDisplayModeCount() override { return 1; }
+    IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = fModeID; return kIOReturnSuccess; }
+    IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+        if (mode != fModeID || !info) return kIOReturnBadArgument;
+        bzero(info, sizeof(*info));
+        info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
+        info->refreshRate = (IOFixed1616)(((uint64_t)fRefreshMilliHz << 16) / 1000); info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kFramebufferSupportsGammaCorrection;
+        return kIOReturnSuccess;
+    }
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+    IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi) override {
+        if (mode != fModeID || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+        bzero(pi, sizeof(*pi));
+        pi->bytesPerRow = fRowBytes; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
+        pi->componentCount = 3; pi->bitsPerComponent = 8;
+        pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
+        strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+        pi->activeWidth = fWidth; pi->activeHeight = fHeight;
+        return kIOReturnSuccess;
+    }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = fModeID; *depth = 0; return kIOReturnSuccess; }
+    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == fModeID && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+        if (mode != fModeID || !info) return kIOReturnUnsupportedMode;
+        bzero(info, sizeof(*info));
+        info->appleTimingID = kIOTimingIDInvalid;
+        if (fHead && fCfg.pixelClockKHz) {
+            IODetailedTimingInformationV2 *d = &info->detailedInfo.v2;
+            info->flags = kIODetailedTimingValid;
+            d->pixelClock = d->minPixelClock = d->maxPixelClock = (UInt64)fCfg.pixelClockKHz * 1000;
+            d->horizontalActive = fCfg.width; d->horizontalBlanking = fCfg.hTotal - fCfg.width;
+            d->horizontalSyncOffset = fCfg.hSyncStart - fCfg.width; d->horizontalSyncPulseWidth = fCfg.hSyncEnd - fCfg.hSyncStart;
+            d->verticalActive = fCfg.height; d->verticalBlanking = fCfg.vTotal - fCfg.height;
+            d->verticalSyncOffset = fCfg.vSyncStart - fCfg.height; d->verticalSyncPulseWidth = fCfg.vSyncEnd - fCfg.vSyncStart;
+            d->horizontalSyncConfig = (fCfg.syncFlags & 1) ? kIOSyncPositivePolarity : 0;
+            d->verticalSyncConfig = (fCfg.syncFlags & 2) ? kIOSyncPositivePolarity : 0;
+            d->numLinks = 1;
+            return kIOReturnSuccess;
+        }
+        if (!gTiming || !fFrameNs) return kIOReturnSuccess;
+        if (fSplitScanout) {
+            IODetailedTimingInformationV2 &t = info->detailedInfo.v2;
+            t.pixelClock = t.minPixelClock = t.maxPixelClock = 1331070000ull;
+            t.horizontalActive = 3840;
+            t.horizontalBlanking = 320;
+            t.horizontalSyncOffset = 96;
+            t.horizontalSyncPulseWidth = 128;
+            t.horizontalSyncConfig = kIOSyncPositivePolarity;
+            t.verticalActive = 2160;
+            t.verticalBlanking = 62;
+            t.verticalSyncOffset = 8;
+            t.verticalSyncPulseWidth = 10;
+            t.numLinks = 1;
+            info->flags = kIODetailedTimingValid;
+            return kIOReturnSuccess;
+        }
+        uint32_t hTotal = fHTotal, vTotal = fVTotal;
+        if (hTotal <= fWidth) hTotal = fWidth + 160;
+        if (vTotal <= fHeight) vTotal = fHeight + 46;
+        const uint64_t pixels = (uint64_t)hTotal * vTotal;
+        const uint64_t clock = pixels * 1000000000ull / fFrameNs;
+        IODetailedTimingInformationV2 &t = info->detailedInfo.v2;
+        t.pixelClock = t.minPixelClock = t.maxPixelClock = clock;
+        t.horizontalActive = fWidth;  t.horizontalBlanking = hTotal - fWidth;
+        t.verticalActive = fHeight;   t.verticalBlanking = vTotal - fHeight;
+        info->flags = kIODetailedTimingValid;
+        if (!fTimingLogged) {
+            fTimingLogged = true;
+            PFBLOG("timing: %ux%u in %ux%u totals (OTG read %ux%u) at %u.%03u Hz, pixel clock %llu Hz", fWidth, fHeight,
+                   hTotal, vTotal, fHTotal, fVTotal, fRefreshMilliHz / 1000, fRefreshMilliHz % 1000,
+                   (unsigned long long)clock);
+        }
+        return kIOReturnSuccess;
+    }
+    IOItemCount getConnectionCount() override { return 1; }
+    IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
+        if (type == kIOFBVBLInterruptType) {
+            for (Irq &q : fVbl) if (!q.proc) {
+                q.target = target; q.ref = ref; __atomic_store_n(&q.proc, proc, __ATOMIC_RELEASE);
+                PFBLOG("VBL handler %u: %s", (unsigned)(&q - fVbl), target ? target->getMetaClass()->getClassName() : "(no target)");
+                if (iref) *iref = &q;
+                return kIOReturnSuccess;
+            }
+            PFBLOG("VBL handler refused: all %u taken", (unsigned)(sizeof fVbl / sizeof fVbl[0]));
+            return kIOReturnNoResources;
+        }
+        if (type == kIOFBConnectInterruptType) {
+            fConnect.target = target;
+            fConnect.ref = ref;
+            __atomic_store_n(&fConnect.proc, proc, __ATOMIC_RELEASE);
+            if (iref) *iref = &fConnect;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnUnsupported;
+    }
+    IOReturn unregisterInterrupt(void *iref) override {
+        if (iref == &fConnect) __atomic_store_n(&fConnect.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+        for (Irq &q : fVbl) if (iref == &q) __atomic_store_n(&q.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
+    IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
+    IOReturn setGammaTable(UInt32, UInt32, UInt32, void *) override { return kIOReturnSuccess; }
+    IOReturn setGammaTable(UInt32, UInt32, UInt32, void *, bool) override { return kIOReturnSuccess; }
+    IOReturn setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits) override { return kIOReturnSuccess; }
+    IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { return kIOReturnSuccess; }
+    IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
+    // power and connection answers as NullMoth's NMIntelFB/NVRMFB give them: acknowledge at once, never queue on the
+    // controller thread (a base-class power change waited 45 s for an acknowledge and froze WindowServer restarts)
+    IOReturn setPowerState(unsigned long ordinal, IOService *) override {
+        handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
+        return kIOPMAckImplied;
+    }
+    // After a system sleep IOFramebuffer leaves pagingState false (systemWork, kIOFBNotifyWillSleep) until the driver
+    // reports the wake from the controller's power thread. This driver acknowledges power changes itself and never
+    // gets onto that thread (handleEvent is a no-op anywhere else), so after a wake from hibernation every user-client
+    // call waited in _extEntry for good: WindowServer sat in displayDidWake -> IOFBGetCurrentDisplayModeAndDepth until
+    // the watchdog panicked the Mac. debug.phxfb_wake=1 (written once the GPU has been brought up again) opens the
+    // gate: pagingState back on and the sleepers on fServerConnect woken, under the controller's work loop.
+    static IOReturn wakeGated(OSObject *o, void *, void *, void *, void *) {
+        PhxAMDFB *me = static_cast<PhxAMDFB *>(o);
+        me->pagingState = true;
+        struct Gate : IOWorkLoop { static void wake(IOWorkLoop *w, void *e) { static_cast<Gate *>(w)->wakeupGate(e, false); } };
+        if (IOWorkLoop *wl = me->getControllerWorkLoop()) Gate::wake(wl, &me->fServerConnect);
+        return kIOReturnSuccess;
+    }
+    void forceWake() {
+        IOWorkLoop *wl = getControllerWorkLoop();
+        if (wl) wl->runAction(&PhxAMDFB::wakeGated, this); else pagingState = true;
+        deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)true);
+        deliverFramebufferNotification(kIOFBNotifyDidPowerOn, (void *)false);   // the pair IOFBController sends after a power-up
+    }
+    IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+        trace("attr", attribute, value);
+        if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
+        if (attribute == kIOPowerAttribute) {
+            displayPower(value != 0);
+            if (value) { IOReturn r = IOFramebuffer::setAttribute(attribute, value); handleEvent(kIOFBNotifyDidPowerOn);
+                         return r == kIOReturnUnsupported ? kIOReturnSuccess : r; }
+            handleEvent(kIOFBNotifyWillPowerOff);
+            IOReturn r = IOFramebuffer::setAttribute(attribute, value);
+            return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+        }
+        return IOFramebuffer::setAttribute(attribute, value);
+    }
+    IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+        if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
+        return IOFramebuffer::getAttribute(attribute, value);
+    }
+    IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
+        trace("conn", attribute, value);
+        switch (attribute) {
+        case kConnectionPower:
+            fConnPower = value != 0;
+            displayPower(value != 0);
+            return kIOReturnSuccess;
+        case kConnectionColorModesSupported: case kConnectionColorDepthsSupported:
+        case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported: case kConnectionColorMode:
+        case kConnectionDisplayFlags: case kConnectionFlags:
+            return kIOReturnSuccess;
+        default: return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
+        }
+    }
+    IOReturn getAttributeForConnection(IOIndex idx, IOSelect attr, uintptr_t *value) override {
+        if (attr == kConnectionSupportsHLDDCSense && fHead && idx == 0) return kIOReturnSuccess;   // hasDDCConnect/getDDCBlock
+        if (idx != 0 || !value) return kIOReturnBadArgument;
+        switch (attr) {
+        case kConnectionEnable: case kConnectionCheckEnable: *value = connected() ? 1 : 0; return kIOReturnSuccess;
+        case kConnectionFlags: *value = (fHead || fFirmwareDp || fFirmwareUsbC) ? 0 : kIOConnectionBuiltIn; return kIOReturnSuccess;
+        case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
+        case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
+            *value = 0x00000002; return kIOReturnSuccess;
+        default: return IOFramebuffer::getAttributeForConnection(idx, attr, value);
+        }
+    }
+    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
+        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+        return kIOReturnSuccess;
+    }
+    // The accelerator's display pipe asks for the scan-out: its CPU mapping (frames are copied in) and its physical
+    // address in the GPU's VRAM aperture. With no address the pipe got no framebuffer resource, and IOAcceleratorFamily
+    // marks a display pipe active only once one exists (init_framebuffer_resource sets +0x298): every WindowServer
+    // transaction ended kIOReturnNotReady and no frame reached the panel (2026-10-20).
+    // The scan-out through the carve-out, once PhxBringup has published where the carve-out sits (phx-fb-phys) and only
+    // if that view holds the pixels the BAR shows. NULL (copy through the BAR) until then.
+    IOMemoryMap *aliasMap() {
+        if (fAliasMap || fAliasTries >= 3) return fAliasMap;
+        if (!OSCompareAndSwap(0, 1, &fAliasBusy)) return nullptr;
+        if (!fAliasMap && fAliasTries < 3) {
+            fAliasTries++;
+            uint64_t fbPhys = 0, barOff = ~0ull;
+            if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+                while (OSObject *o = it->getNextObject()) {
+                    IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+                    OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty("phx-fb-phys")) : nullptr;
+                    if (n) { fbPhys = n->unsigned64BitValue(); break; }
+                }
+                it->release();
+            }
+            for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount(); i++) {
+                IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+                if (dm && fBase >= dm->getPhysicalAddress() && fBase - dm->getPhysicalAddress() < dm->getLength()) {
+                    barOff = fBase - dm->getPhysicalAddress();
+                    break;
+                }
+            }
+            const uint64_t phys = fbPhys + barOff, bytes = fHead ? kHead1VramBytes : (uint64_t)fRowBytes * fHeight;
+            IOMemoryMap *m = nullptr;
+            if (fbPhys && barOff != ~0ull)
+                if (IODeviceMemory *dm = IODeviceMemory::withRange(phys, bytes)) { m = dm->map(kIOMapWriteCombineCache); dm->release(); }
+            if (m) {
+                const volatile uint32_t *a = (const volatile uint32_t *)m->getVirtualAddress();
+                const volatile uint32_t *b = (const volatile uint32_t *)fSurfMap->getVirtualAddress();
+                const uint64_t words = bytes / 4, step = words / 4096 ? words / 4096 : 1;
+                unsigned same = 0, nz = 0, n = 0;
+                for (uint64_t w = 0; w < words; w += step, n++) { const uint32_t x = a[w], y = b[w]; same += x == y; nz += y != 0; }
+                PFBLOG("alias: scan-out at BAR offset 0x%llx = system RAM 0x%llx: %u of %u samples match the BAR (%u non-zero)",
+                       barOff, phys, same, n, nz);
+                if (same == n && nz) fAliasMap = m; else m->release();
+            } else {
+                PFBLOG("alias: carve-out 0x%llx, scan-out BAR offset 0x%llx: no system-RAM view, copying through the BAR", fbPhys, barOff);
+            }
+        }
+        fAliasBusy = 0;
+        return fAliasMap;
+    }
+    // ---- double-buffered scan-out (see debug.phxfb_dbuf) ----
+    enum : uint32_t {
+        kSeg2 = 0x34c0,
+        kHubpTiling = kSeg2 + 0x05e7,
+        kHubpPitch = kSeg2 + 0x0607,
+        kHubpAddrLo = kSeg2 + 0x060a,
+        kHubpAddrHi = kSeg2 + 0x060b,
+        kHubpFlipCtl = kSeg2 + 0x061b,
+        kHubpInuseLo = kSeg2 + 0x0621, kHubpInuseHi = kSeg2 + 0x0622,
+        kHubpSysLo = kSeg2 + 0x0635, kHubpSysHi = kSeg2 + 0x0636,
+        kVmFbBase = kSeg2 + 0x0475, kVmFbTop = kSeg2 + 0x0476,
+    };
+    IOLock *fDbufLock = nullptr;
+    IOMemoryMap *fBackMap = nullptr;
+    uint64_t fMc[2] = { 0, 0 };
+    void *fKvaBuf[2] = { nullptr, nullptr };
+    uint64_t fFrameBytes = 0;
+    unsigned fFront = 0;
+    bool fDbufOn = false, fDbufHeld = false;
+    bool fSplitScanout = false;
+    SInt32 fDbufGenSeen = -1;
+
+    uint32_t mmio(uint32_t i) { return ((volatile uint32_t *)fMmio->getVirtualAddress())[i]; }
+    void mmioW(uint32_t i, uint32_t v) { ((volatile uint32_t *)fMmio->getVirtualAddress())[i] = v; }
+    phxdp::ScanoutIo scanoutIo() {
+        return {this,
+                [](void *ctx, uint32_t reg) { return static_cast<PhxAMDFB *>(ctx)->mmio(reg); },
+                [](void *ctx, uint32_t reg, uint32_t val) { static_cast<PhxAMDFB *>(ctx)->mmioW(reg, val); },
+                [](void *, unsigned usec) { IODelay(usec); }};
+    }
+    uint64_t hubpAddr() { return ((uint64_t)(mmio(kHubpAddrHi) & 0xffff) << 32) | mmio(kHubpAddrLo); }
+    bool flipPending() {
+        return fSplitScanout ? phxdp::scanout::splitFlipPending(scanoutIo()) : (mmio(kHubpFlipCtl) & 0x100u) != 0;
+    }
+    uint64_t childProp(const char *name) {
+        uint64_t v = 0;
+        if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = it->getNextObject()) {
+                IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+                OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty(name)) : nullptr;
+                if (n) { v = n->unsigned64BitValue(); break; }
+            }
+            it->release();
+        }
+        return v;
+    }
+    bool waitFlipLatched() {
+        if (!flipPending()) return true;
+        const uint64_t t0 = mach_absolute_time();
+        uint64_t limit; nanoseconds_to_absolutetime(fFrameNs * 5 / 2, &limit);
+        bool ok = false;
+        while (mach_absolute_time() - t0 < limit) { if (!flipPending()) { ok = true; break; } IODelay(20); }
+        uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        if ((int)(ns / 1000) > gDbufWaitMaxUs) gDbufWaitMaxUs = (int)(ns / 1000);
+        OSAddAtomic64(1, ok ? &gDbufWaits : &gDbufWaitTimeouts);
+        return ok;
+    }
+    bool hubpPoint(unsigned idx) {
+        if (fSplitScanout) {
+            if (!phxdp::scanout::pointSplit(scanoutIo(), fMc[idx])) return false;
+            fFront = idx;
+            return true;
+        }
+        uint32_t fc = mmio(kHubpFlipCtl);
+        if (fc & 0x2u) mmioW(kHubpFlipCtl, fc & ~0x2u);
+        mmioW(kHubpAddrHi, (uint32_t)(fMc[idx] >> 32) & 0xffff);
+        mmioW(kHubpAddrLo, (uint32_t)fMc[idx]);
+        fFront = idx;
+        return true;
+    }
+    bool dbufHome(const char *why) {
+        if (!fDbufOn) return true;
+        if (fSplitScanout) {
+            if (!waitFlipLatched() || !phxdp::scanout::splitActive(scanoutIo(), fRowBytes / 4)) return false;
+            if (hubpAddr() == fMc[1]) {
+                phxNtCopy(fKvaBuf[0], fKvaBuf[1], fFrameBytes);
+                __asm__ __volatile__("sfence" ::: "memory");
+                if (!hubpPoint(0) || !waitFlipLatched()) return false;
+            }
+            if (hubpAddr() != fMc[0] || phxdp::scanout::address(scanoutIo(), phxdp::scanout::kPipe3) != fMc[0])
+                return false;
+        } else if (fMmio && fFront != 0 && hubpAddr() == fMc[1]) {
+            waitFlipLatched();
+            phxNtCopy(fKvaBuf[0], fKvaBuf[1], fFrameBytes);
+            if (hubpPoint(0)) waitFlipLatched();
+        }
+        fDbufOn = false;
+        fFront = 0;
+        OSAddAtomic64(1, &gDbufHomes);
+        if (gDbufState == 1) gDbufState = 0;
+        PFBLOG("dbuf: back on the firmware's surface (%s)", why);
+        return true;
+    }
+    void dbufRefuse(int state, const char *fmt, uint64_t a, uint64_t b) {
+        gDbufState = state;
+        PFBLOG("dbuf: refused (%d): %s 0x%llx 0x%llx", state, fmt, (unsigned long long)a, (unsigned long long)b);
+    }
+    bool dbufSetup() {
+        if (!fMmio || fMmio->getLength() < (uint64_t)(kHubpSysHi + 1) * 4) { dbufRefuse(-1, "no BAR5 view", 0, 0); return false; }
+        IOMemoryMap *alias = gAlias ? aliasMap() : nullptr;
+        const uint64_t fbPhys = childProp("phx-fb-phys"), fbSize = childProp("phx-fb-size"), mcBase = childProp("phx-fb-mc-base"),
+                       aperLen = childProp("phx-fb-aper-len");
+        if (!alias || !fbPhys || !fbSize || !mcBase || !aperLen) { dbufRefuse(-2, "carve-out phys/size or the alias view missing", fbPhys, fbSize); return false; }
+        uint64_t barOff = ~0ull;
+        for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount(); i++) {
+            IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+            if (dm && fBase >= dm->getPhysicalAddress() && fBase - dm->getPhysicalAddress() < dm->getLength()) { barOff = fBase - dm->getPhysicalAddress(); break; }
+        }
+        const uint64_t cur = hubpAddr();
+        if (barOff == ~0ull || cur != mcBase + barOff) { dbufRefuse(-3, "HUBP0 scans out / expected", cur, mcBase + barOff); return false; }
+        { const uint32_t p = mmio(kHubpPitch) & 0x3fff;
+        if ((p + 1 != fRowBytes / 4 && p != fRowBytes / 4) || (fRowBytes & 3)) { dbufRefuse(-4, "HUBP0 pitch / row pixels", mmio(kHubpPitch) & 0x3fff, fRowBytes / 4); return false; } }
+        if (mmio(kHubpTiling) & 0x1f) { dbufRefuse(-11, "HUBP0 surface is not linear, SW_MODE", mmio(kHubpTiling) & 0x1f, 0); return false; }
+        if (mmio(kHubpFlipCtl) & 0x1u) { dbufRefuse(-8, "SURFACE_UPDATE_LOCK is held, FLIP_CONTROL", mmio(kHubpFlipCtl), 0); return false; }
+        const uint64_t bytes = round_page_64((uint64_t)fRowBytes * fHeight);
+        const uint64_t off = ((uint64_t)(gDbufOffMb > 0 ? gDbufOffMb : 512) << 20);
+        if (off < aperLen || off < barOff + bytes || off + bytes > fbSize) { dbufRefuse(-9, "second surface offset / carve-out size", off, fbSize); return false; }
+        const uint64_t mc1 = mcBase + off;
+        const uint64_t fbLo = (uint64_t)(mmio(kVmFbBase) & 0xffffff) << 24, fbHi = ((uint64_t)(mmio(kVmFbTop) & 0xffffff) << 24) | 0xffffff;
+        if (cur < fbLo || cur + bytes - 1 > fbHi || mc1 < fbLo || mc1 + bytes - 1 > fbHi) { dbufRefuse(-5, "outside DCN's FB window", fbLo, fbHi); return false; }
+        const uint64_t sLo = (uint64_t)(mmio(kHubpSysLo) & 0x3fffffff) << 18, sHi = ((uint64_t)(mmio(kHubpSysHi) & 0x3fffffff) << 18) | 0x3ffff;
+        const bool curSys = cur >= sLo && cur + bytes - 1 <= sHi, newSys = mc1 >= sLo && mc1 + bytes - 1 <= sHi;
+        if (curSys != newSys) { dbufRefuse(-6, "system aperture covers one surface only", sLo, sHi); return false; }
+        if (!fBackMap) {
+            if (IODeviceMemory *dm = IODeviceMemory::withRange(fbPhys + off, bytes)) { fBackMap = dm->map(kIOMapWriteCombineCache); dm->release(); }
+            if (!fBackMap) { dbufRefuse(-7, "second surface would not map at", fbPhys + off, bytes); return false; }
+        }
+        fMc[0] = cur; fMc[1] = mc1; fFrameBytes = bytes;
+        fKvaBuf[0] = (void *)alias->getVirtualAddress(); fKvaBuf[1] = (void *)fBackMap->getVirtualAddress();
+        phxNtCopy(fKvaBuf[1], fKvaBuf[0], bytes);
+        fFront = 0; fDbufOn = true; gDbufState = 1;
+        PFBLOG("dbuf: on: surface 0 at DCN 0x%llx, surface 1 at DCN 0x%llx (carve-out +0x%llx, phys 0x%llx), %llu bytes, FB window 0x%llx-0x%llx",
+               (unsigned long long)fMc[0], (unsigned long long)fMc[1], (unsigned long long)off, (unsigned long long)(fbPhys + off),
+               (unsigned long long)bytes, (unsigned long long)fbLo, (unsigned long long)fbHi);
+        return true;
+    }
+    IOReturn dbufBack(NVRMVramRequest *r) {
+        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+        if (!fDbufLock || fStopping) return kIOReturnUnsupported;
+        if (!gDbuf && !fDbufOn) return kIOReturnUnsupported;
+        IOLockLock(fDbufLock);
+        if (fSplitScanout && !phxdp::scanout::splitActive(scanoutIo(), fRowBytes / 4)) {
+            dbufRefuse(-12, "split scanout lost its paired linear surfaces", 0, 0);
+            IOLockUnlock(fDbufLock);
+            return kIOReturnNotReady;
+        }
+        const SInt32 gen = gDbufGen;
+        if (gDbuf > 1 && gDbufTrialEnd && mach_absolute_time() > gDbufTrialEnd) { gDbuf = 0; gDbufTrialEnd = 0; PFBLOG("dbuf: trial over"); }
+        if (!gDbuf) {
+            const bool homed = dbufHome("debug.phxfb_dbuf=0");
+            IOLockUnlock(fDbufLock);
+            return homed ? kIOReturnUnsupported : kIOReturnBusy;
+        }
+        if (!fDbufOn) {
+            if (gDbufState < 0 && gen == fDbufGenSeen) { IOLockUnlock(fDbufLock); return kIOReturnUnsupported; }
+            fDbufGenSeen = gen;
+            if (!dbufSetup()) { IOLockUnlock(fDbufLock); return kIOReturnUnsupported; }
+        }
+        const uint64_t cur = hubpAddr();
+        if (cur != fMc[fFront]) {
+            if (cur == fMc[0] || cur == fMc[1]) { fFront = cur == fMc[1] ? 1 : 0; OSAddAtomic64(1, &gDbufAdopted); }
+            else { fDbufOn = false; dbufRefuse(-10, "HUBP0 re-programmed, scans out / ours", cur, fMc[fFront]); IOLockUnlock(fDbufLock); return kIOReturnUnsupported; }
+        }
+        if (!waitFlipLatched()) { IOLockUnlock(fDbufLock); return kIOReturnBusy; }
+        const unsigned back = fFront ^ 1u;
+        r->kva = fKvaBuf[back]; r->phys = 0; r->actualSize = fFrameBytes;
+        r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes; r->flags = back;
+        fDbufHeld = true;
+        return kIOReturnSuccess;
+    }
+    IOReturn dbufFlip(NVRMVramRequest *r) {
+        if (!fDbufLock || !fDbufHeld) return kIOReturnNotPermitted;
+        fDbufHeld = false;
+        IOReturn result = kIOReturnSuccess;
+        if (r && r->version == NVRM_VRAM_ABI_VERSION && fDbufOn && r->flags < 2 && r->flags != fFront) {
+            __asm__ __volatile__("sfence" ::: "memory");
+            if (hubpPoint(r->flags)) OSAddAtomic64(1, &gDbufFlips);
+            else result = kIOReturnBusy;
+        }
+        IOLockUnlock(fDbufLock);
+        return result;
+    }
+    void dbufStop() {
+        if (!fDbufLock) return;
+        IOLockLock(fDbufLock);
+        dbufHome("stop");
+        OSSafeReleaseNULL(fBackMap);
+        IOLockUnlock(fDbufLock);
+    }
+
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+        if (fn && fn->isEqualTo(PHX_FN_SCANOUT_BACK)) return fHead ? kIOReturnUnsupported : dbufBack((NVRMVramRequest *)p1);
+        if (fn && fn->isEqualTo(PHX_FN_SCANOUT_FLIP)) return fHead ? kIOReturnUnsupported : dbufFlip((NVRMVramRequest *)p1);
+        if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
+            NVRMVramRequest *r = (NVRMVramRequest *)p1;
+            if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+            if (!fSurfMap || (fHead && !fOnline)) return kIOReturnNotReady;
+            IOMemoryMap *alias = gAlias ? aliasMap() : nullptr;
+            r->kva = (void *)(alias ? alias : fSurfMap)->getVirtualAddress();
+            r->phys = fBase; r->actualSize = round_page_64((uint64_t)fRowBytes * fHeight);
+            r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+            return kIOReturnSuccess;
+        }
+        if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
+        if (fn && fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((NVRMVramRequest *)p1);
+        if (fn && (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES) || fn->isEqualTo(NVRM_GPUVA_FN_ALLOC) || fn->isEqualTo(NVRM_GPUVA_FN_MAP) ||
+                   fn->isEqualTo(NVRM_GPUVA_FN_FREE)))
+            return rmCall(fn, p1);
+        return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+    }
+};
+
+OSDefineMetaClassAndStructors(PhxAMDFB, IOFramebuffer)
+
+// The panel's brightness as a display parameter. IOGraphics looks for parameter handlers under the framebuffer, and
+// takes a built-in TFT panel for a backlit one (AppleBacklightDisplay) only while a service named "backlight" exists.
+class PhxBacklight : public IODisplayParameterHandler {
+    OSDeclareDefaultStructors(PhxBacklight)
+    PhxAMDFB *fFB = nullptr;
+    uint32_t fLevel = kBlMax;
+public:
+    static PhxBacklight *withFramebuffer(PhxAMDFB *fb) {
+        PhxBacklight *b = new PhxBacklight;
+        if (b && !b->init()) OSSafeReleaseNULL(b);
+        if (b) { b->fFB = fb; fb->backlightRead(&b->fLevel); }
+        return b;
+    }
+    bool setDisplay(IODisplay *display) override {
+        if (!display) return true;
+        OSObject *p = display->copyProperty(gIODisplayParametersKey);
+        OSDictionary *cur = OSDynamicCast(OSDictionary, p);
+        OSDictionary *params = cur ? OSDictionary::withDictionary(cur) : OSDictionary::withCapacity(2);
+        OSSafeReleaseNULL(p);
+        if (!params) return false;
+        fFB->backlightRead(&fLevel);
+        IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, kBlMax);
+        IODisplay::setParameter(params, gIODisplayBrightnessKey, (SInt32)fLevel);
+        // CoreBrightness sets the linear ones, as an Intel MacBook's framebuffer offers them: with "brightness" alone
+        // the slider moved and no parameter ever reached the panel (2026-10-25)
+        const OSSymbol *linear[] = { gIODisplayLinearBrightnessKey, gIODisplayUsableLinearBrightnessKey };
+        for (const OSSymbol *k : linear) { IODisplay::addParameter(params, k, 0, kBlMax); IODisplay::setParameter(params, k, (SInt32)fLevel); }
+        display->setProperty(gIODisplayParametersKey, params);
+        params->release();
+        PFBLOG("backlight: brightness parameter on %s, %u of %u", display->getName(), fLevel, kBlMax);
+        return true;
+    }
+    // the last parameter set, in the registry: PhxAMDFB's log does not reach the unified log
+    uint32_t fSets = 0;
+    bool doIntegerSet(OSDictionary *, const OSSymbol *paramName, UInt32 value) override {
+        setProperty("PhxLastParam", const_cast<OSSymbol *>(paramName)); setProperty("PhxLastValue", value, 32); setProperty("PhxSets", ++fSets, 32);
+        fFB->trace(paramName->getCStringNoCopy(), 0x20202020, value);
+        setProperty("PhxDark", fFB->backlightDark());
+        if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey
+            && paramName != gIODisplayUsableLinearBrightnessKey) return false;
+        if (!fFB->backlightSet(value)) return false;
+        fLevel = value > kBlMax ? kBlMax : value;
+        return true;
+    }
+    bool doDataSet(const OSSymbol *, OSData *) override { return false; }
+    IOReturn setProperties(OSObject *properties) override {
+        OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+        if (OSCollectionIterator *it = d ? OSCollectionIterator::withCollection(d) : nullptr) {
+            while (const OSSymbol *k = OSDynamicCast(OSSymbol, it->getNextObject())) fFB->trace(k->getCStringNoCopy(), 0x2a2a2a2a, 0);
+            it->release();
+        }
+        return kIOReturnUnsupported;
+    }
+    bool doUpdate() override { return true; }
+};
+OSDefineMetaClassAndStructors(PhxBacklight, IODisplayParameterHandler)
+
+static IOService *phxBacklightCreate(PhxAMDFB *fb)
+{
+    PhxBacklight *b = PhxBacklight::withFramebuffer(fb);
+    if (!b) return nullptr;
+    b->setName("backlight");
+    if (!b->attach(fb)) { b->release(); return nullptr; }
+    b->registerService();
+    return b;
+}
+
+// One boot per arming: `nvram phxfb-boot=1` lets the next start take the panel, and start removes the variable and
+// commits NVRAM at once, so a boot that panics after this point comes back on the firmware framebuffer without hands.
+static bool takeBootArming(const char *variable)
+{
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return false;
+    OSObject *o = opts->copyProperty(variable);
+    const bool armed = o != nullptr;
+    bool stuck = false;
+    OSSafeReleaseNULL(o);
+    if (armed) {
+        opts->removeProperty(variable);
+        // the forced commit: the throttled one (IONVRAM-SYNCNOW) left the variable in flash once, and the boot after a
+        // panic took the panel again (2026-10-20)
+        if (OSString *why = OSString::withCString("phxfb")) { opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why); why->release(); }
+        o = opts->copyProperty(variable);
+        stuck = o != nullptr;
+        PFBLOG("NVRAM %s taken (%s)", variable, stuck ? "STILL SET: removal refused, not taking the panel" : "removed and committed");
+        OSSafeReleaseNULL(o);
+    }
+    opts->release();
+    return armed && !stuck;
+}
+
+// One-shot hardware trial for the ARZOPA on OTG0/DIG3. Keep the firmware's
+// linear surface address and stride so the boot console remains backed by
+// the same memory. Publish new geometry only after the hardware settles.
+bool PhxAMDFB::tryUsbCPrimaryMode()
+{
+    if (!takeBootArming("phxfb-usbc-primary-trial")) return false;
+
+    constexpr uint32_t hpd = 0x53ec, dig1 = 0x5672, dig3 = 0x5872;
+    constexpr uint32_t otg0 = 0x5001, otg1 = 0x5081, dpLink = 0x58c8;
+    constexpr uint32_t dpConfig = 0x58cb, stream = 0x58cc;
+    constexpr uint32_t updateLock = 0x504a, frameCount = 0x500c;
+    constexpr uint32_t enable = 1, streamActive = 0x10000;
+    if (!fMmio || fMmio->getLength() < (0x590fu + 1) * 4 ||
+        fWidth < 1920 || fHeight < 1080 || fRowBytes < 1920 * 4 ||
+        (mmio(kHubpTiling) & 0x1f) ||
+        ((mmio(kHubpPitch) & 0x3fff) + 1 != fRowBytes / 4) ||
+        !(mmio(hpd) & 0x10) || (mmio(dig1) & 1) || !(mmio(dig3) & 1) ||
+        !(mmio(otg0) & 1) || (mmio(otg1) & 1) ||
+        (mmio(dpLink) & 0x110) != 0x110 || (mmio(dpConfig) & 3) != 3 ||
+        (mmio(updateLock) & 0x101) ||
+        (mmio(stream) & (enable | streamActive)) != (enable | streamActive)) {
+        PFBLOG("USB-C primary trial skipped: unexpected boot route, link, or scanout");
+        return false;
+    }
+
+    constexpr uint32_t pixelRate = 0x140, dtoPhase = 0x141, dtoModulo = 0x142;
+    constexpr uint32_t dtoEnable = 0x10, dtoActive = 0x80;
+    const uint32_t oldPixelRate = mmio(pixelRate) & ~dtoActive;
+    if ((oldPixelRate & 0x3010) != 0x1010) {
+        PFBLOG("USB-C primary trial skipped: unexpected DTO source");
+        return false;
+    }
+    constexpr uint32_t streamN = 0x58d1, streamM = 0x58d2;
+    constexpr uint64_t linkClockHz = 540000000; // HBR2, verified against DPCD
+    const uint32_t oldPhase = mmio(dtoPhase), oldModulo = mmio(dtoModulo);
+    const uint32_t oldN = mmio(streamN) & 0xffffff, oldM = mmio(streamM) & 0xffffff;
+    const uint64_t streamHz = oldN ? linkClockHz * oldM / oldN : 0;
+    if (oldModulo != 600000000 || !oldPhase ||
+        streamHz < oldPhase * 95ull / 100 || streamHz > oldPhase * 105ull / 100) {
+        PFBLOG("USB-C primary trial skipped: firmware link clock could not be verified");
+        return false;
+    }
+
+    struct Register { uint32_t address, value; };
+    // 340.2 MHz, 2100 x 1125, 144 Hz, four HBR2 lanes. Values correspond
+    // to prepare-primary-timing.py and preserve the firmware scanout pitch.
+    constexpr Register mode[] = {
+        {0x4fea, 2099}, {0x4feb, 0x005c07dc}, {0x4fec, 0x002c0000}, {0x4fed, 0},
+        {0x4fef, 1124}, {0x4ff0, 0}, {0x4ff1, 0}, {0x4ff3, 0}, {0x4ff6, 0x00290461}, {0x4ff7, 0x00050000}, {0x4ff8, 0},
+        {0x590c, 0x08340465}, {0x590d, 0x005c0029}, {0x590e, 0x002c0005},
+        {0x590f, 0x07800438}, {streamN, 0x8000}, {streamM, 0x50a4},
+        {0x3aaa, 0x04380780}, {0x3aa9, 0}, {0x3aae, 0x04380780}, {0x3aad, 0},
+        {0x41d2, 0x04380780}, {0x41d3, 0x04380780},
+    };
+    uint32_t saved[sizeof(mode) / sizeof(mode[0])];
+    for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); ++i)
+        saved[i] = mmio(mode[i].address);
+
+    const uint32_t originalStream = mmio(stream) & ~streamActive;
+    auto waitForStream = [&](bool active) {
+        for (unsigned i = 0; i < 50; ++i) {
+            if (((mmio(stream) & streamActive) != 0) == active) return true;
+            IOSleep(2);
+        }
+        return false;
+    };
+
+    mmioW(stream, originalStream & ~enable);
+    if (!waitForStream(false)) {
+        mmioW(stream, originalStream);
+        PFBLOG("USB-C primary trial skipped: could not blank the stream");
+        return false;
+    }
+
+    auto setDtoEnabled = [&](bool enabled) {
+        mmioW(pixelRate, enabled ? oldPixelRate : oldPixelRate & ~dtoEnable);
+        for (unsigned i = 0; i < 50; ++i) {
+            if (((mmio(pixelRate) & dtoActive) != 0) == enabled) return true;
+            IOSleep(2);
+        }
+        return false;
+    };
+    if (!setDtoEnabled(false)) {
+        setDtoEnabled(true);
+        mmioW(stream, originalStream);
+        PFBLOG("USB-C primary trial skipped: DTO did not disable");
+        return false;
+    }
+    mmioW(dtoPhase, 340200000);
+    const bool clockActive = setDtoEnabled(true);
+    if (clockActive) {
+        mmioW(updateLock, 1);
+        for (const auto &reg : mode) mmioW(reg.address, reg.value);
+        mmioW(updateLock, 0);
+    }
+    mmioW(stream, originalStream);
+    if (clockActive && waitForStream(true)) {
+        const uint32_t before = mmio(frameCount) & 0xffffff;
+        const uint64_t start = mach_absolute_time();
+        IOSleep(250);
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        const uint32_t frames = ((mmio(frameCount) & 0xffffff) - before) & 0xffffff;
+        const uint64_t mhz = ns ? frames * 1000000000000ull / ns : 0;
+        PFBLOG("USB-C primary trial readback: %llu mHz, %u frames, HPD 0x%x, DTO %u/%u, totals %ux%u",
+               mhz, frames, mmio(hpd), mmio(dtoPhase), mmio(dtoModulo),
+               mmio(0x4fea) + 1, mmio(0x4fef) + 1);
+        if ((mmio(hpd) & 0x10) && mhz >= 138000 && mhz <= 150000) {
+            fWidth = 1920;
+            fHeight = 1080;
+            fHTotal = 2100;
+            fVTotal = 1125;
+            fRefreshMilliHz = 144000;
+            fFrameNs = 1000000000000ull / fRefreshMilliHz;
+            PFBLOG("USB-C primary trial: 1920x1080 at 144 Hz");
+            return true;
+        }
+    } else {
+        PFBLOG("USB-C primary trial: clock or stream failed to restart (0x%x, 0x%x)",
+               mmio(pixelRate), mmio(stream));
+    }
+
+    mmioW(stream, originalStream & ~enable);
+    waitForStream(false);
+    setDtoEnabled(false);
+    mmioW(dtoPhase, oldPhase);
+    setDtoEnabled(true);
+    mmioW(updateLock, 1);
+    for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); ++i)
+        mmioW(mode[i].address, saved[i]);
+    mmioW(updateLock, 0);
+    mmioW(stream, originalStream);
+    PFBLOG("USB-C primary trial rolled back; firmware stream %s",
+           waitForStream(true) ? "active" : "not active");
+    return false;
+}
+
+static PhxAMDFB *gFbSelf[2];
+static void phxFb1Install();
+
+// Head 1: created by head 0's start, attached to the same PCI device. It starts with nothing connected.
+bool PhxAMDFB::startSecond(IOService *provider)
+{
+    fPCI = OSDynamicCast(IOPCIDevice, provider);
+    if (!fPCI || !fBase) return false;
+    bool inBar = false;
+    for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount(); i++) {
+        IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+        if (dm && fBase >= dm->getPhysicalAddress() && fBase - dm->getPhysicalAddress() + kHead1VramBytes <= dm->getLength()) inBar = true;
+    }
+    if (!inBar) { PFBLOG("head 1: VRAM 0x%llx + %llu MB is outside the GPU's BARs", kHead1VramOff, kHead1VramBytes >> 20); return false; }
+    fBeside = true; fOnline = false;
+    fWidth = 1920; fHeight = 1080; fRowBytes = 1920 * 4; fRefreshMilliHz = 60000; fFrameNs = kFrameNs;
+    if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)kHead1VramBytes)) {
+        fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
+    }
+    if (!fSurfMap) { PFBLOG("head 1: its VRAM at 0x%llx would not map", (unsigned long long)fBase); return false; }
+    setProperty("IOFBDependentID", 0x50485846ull << 32 | 1, 64);
+    setProperty("IOFBDependentIndex", 1ull, 32);
+    setProperty("PhxFBHead", 1ull, 32);
+    if (!IOFramebuffer::start(provider)) { OSSafeReleaseNULL(fSurfMap); return false; }
+    setProperty("IOFBGammaWidth", 8ull, 32);
+    setProperty("IOFBGammaCount", 256ull, 32);
+    setProperty("DisplayGammaChannels", 3ull, 32);
+    setProperty("DisplayGammaEntryCount", 256ull, 32);
+    setProperty("DisplayGammaEntrySize", 1ull, 32);
+    publishMode();
+    fVblTimer = thread_call_allocate(vblFire, this);
+    static IOPMPowerState states[2] = {
+        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    registerPowerDriver(this, states, 2);
+    gFbSelf[1] = this;
+    phxFb1Install();
+    PFBLOG("head 1 published, offline: VRAM offset 0x%llx (physical 0x%llx), %llu MB", kHead1VramOff, (unsigned long long)fBase,
+           kHead1VramBytes >> 20);
+    return true;
+}
+
+bool PhxAMDFB::start(IOService *provider)
+{
+    if (fHead) return startSecond(provider);
+    char arg[8];
+    if (PE_parse_boot_argn("-phxfboff", arg, sizeof arg)) { PFBLOG("-phxfboff: leaving the firmware framebuffer"); return false; }
+    if (!takeBootArming("phxfb-boot")) { PFBLOG("NVRAM phxfb-boot not set: leaving the firmware framebuffer this boot"); return false; }
+    fPCI = OSDynamicCast(IOPCIDevice, provider);
+    if (!fPCI) return false;
+    if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+        while (OSObject *o = it->getNextObject())
+            if (o != this && OSDynamicCast(IOFramebuffer, o)) fBeside = true;
+        it->release();
+    }
+    PE_Video v;
+    bzero(&v, sizeof(v));
+    IOPlatformExpert *pe = getPlatform();
+    if (!pe || pe->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr || v.v_depth != 32 || !v.v_width || !v.v_height ||
+        v.v_rowBytes < v.v_width * 4 || v.v_width > 16384 || v.v_height > 16384) {
+        PFBLOG("no usable boot console (base 0x%lx %lux%lu depth %lu row %lu): leaving the firmware framebuffer",
+               v.v_baseAddr, v.v_width, v.v_height, v.v_depth, v.v_rowBytes);
+        return false;
+    }
+    fWidth = (uint32_t)v.v_width; fHeight = (uint32_t)v.v_height; fRowBytes = (uint32_t)v.v_rowBytes;
+    // once the video console is up, the platform expert hands out the console's kernel mapping, not the physical
+    // address. The GOP surface sits in one of the GPU's BARs (VRAM aperture): find the BAR whose start holds the same
+    // pixels as the console mapping. (A descriptor over the mapping would need prepare(): getPhysicalSegment on an
+    // unwired one panicked, 2026-10-20.)
+    uint64_t base = v.v_baseAddr;
+    if (base >= 0xFFFF800000000000ull) {
+        const volatile uint32_t *con = (const volatile uint32_t *)(uintptr_t)base;
+        const uint32_t probeWords = 64u * 1024u / 4u;
+        uint64_t found = 0;
+        for (uint32_t i = 0; i < fPCI->getDeviceMemoryCount() && !found; i++) {
+            IODeviceMemory *dm = fPCI->getDeviceMemoryWithIndex(i);
+            if (!dm || dm->getLength() < (IOByteCount)fRowBytes * fHeight) continue;
+            IODeviceMemory *sub = IODeviceMemory::withSubRange(dm, 0, 64u * 1024u);
+            IOMemoryMap *m = sub ? sub->map(kIOMapInhibitCache) : nullptr;
+            OSSafeReleaseNULL(sub);
+            if (!m) continue;
+            const volatile uint32_t *bar = (const volatile uint32_t *)m->getVirtualAddress();
+            uint32_t same = 0, nz = 0;
+            for (uint32_t w = 0; w < probeWords; w++) { const uint32_t a = con[w], b = bar[w]; same += a == b; nz += a != 0; }
+            PFBLOG("BAR index %u at 0x%llx: %u of %u words match the console (%u non-zero)", i,
+                   (unsigned long long)dm->getPhysicalAddress(), same, probeWords, nz);
+            if (same == probeWords && nz) found = dm->getPhysicalAddress();
+            m->release();
+        }
+        if (!found) { PFBLOG("the console surface is in none of the GPU's BARs: leaving the firmware framebuffer"); return false; }
+        base = found;
+    }
+    // early in boot the platform expert hands out the physical address with a flag in its low bits (0x820000001): taken
+    // as is, every row WindowServer drew landed one byte off and the panel showed swapped colours (2026-10-20)
+    base &= ~(uint64_t)PAGE_MASK;
+    fBase = (IOPhysicalAddress)base;
+    PFBLOG("console: %ux%u row %u depth %lu at physical 0x%llx", fWidth, fHeight, fRowBytes, v.v_depth, (unsigned long long)fBase);
+    if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
+        fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
+    }
+    if (!fSurfMap) { PFBLOG("the console surface at 0x%llx would not map write-combined", (unsigned long long)fBase); return false; }
+    // IOFramebuffer::start makes the framebuffer's controller only from a dependent ID that is already set
+    // (IOFBController::copyController(kDepIDCreate)); without one the controller stays NULL and the first power-change
+    // callout dereferences it (IOFramebuffer::powerStateWillChangeTo, panic 2026-10-20)
+    setProperty("IOFBDependentID", 0x50485846ull << 32 | 1, 64);   // 'PHXF'
+    setProperty("IOFBDependentIndex", 0ull, 32);
+    // the backlight's handler comes first: IOGraphics checks for a "backlight" service once, when the framebuffer opens
+    fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
+    if (fMmio && fMmio->getLength() < (kBlLock + kBlSeqs[1] + 1) * 4) OSSafeReleaseNULL(fMmio);
+    fDbufLock = IOLockAlloc();
+    uint32_t bl = 0;
+    if (PE_parse_boot_argn("-phxbloff", arg, sizeof arg)) {
+        PFBLOG("backlight: -phxbloff, no brightness control");
+    } else if (!backlightRead(&bl)) {
+        PFBLOG("backlight: the PWM is not running (no MMIO view, or off) -- offering a fixed level anyway");
+        fBlSaved = kBlMax;
+        if (!(fBacklight = phxBacklightCreate(this))) PFBLOG("backlight: the handler would not attach");
+        else PFBLOG("backlight: fixed at %u of %u", fBlSaved, kBlMax);
+    } else if (!(fBacklight = phxBacklightCreate(this))) {
+        PFBLOG("backlight: the handler would not attach");
+    } else {
+        PFBLOG("backlight: PWM at %u of %u", bl, kBlMax);
+    }
+    if (!tryUsbCPrimaryMode()) measureRefresh();
+    if (fMmio && fMmio->getLength() >= (0x5872u + 1) * 4) {
+        const bool dig1 = (mmio(0x5672) & 1) != 0, dig3 = (mmio(0x5872) & 1) != 0;
+        fFirmwareDp = dig1 && !dig3 && (mmio(kDpHpd) & kHpdSense);
+        fFirmwareUsbC = dig3 && !dig1 && (mmio(kUsbCHpd) & kHpdSense);
+    }
+    if (fFirmwareDp && fWidth == 3840 && fHeight == 2160 && fHTotal == 4160 && fVTotal == 2222 &&
+        fRefreshMilliHz >= 138000 && fRefreshMilliHz <= 150000 &&
+        fMmio->getLength() >= (phxdp::scanout::kLastRegister + 1) * 4u) {
+        fSplitScanout = phxdp::scanout::splitActive(scanoutIo(), fRowBytes / 4);
+        if (fSplitScanout) {
+            fRefreshMilliHz = 144000;
+            fFrameNs = 1000000000000ull / fRefreshMilliHz;
+            setProperty("PhxFBSplitScanout", kOSBooleanTrue);
+        }
+    }
+    if (!IOFramebuffer::start(provider)) {
+        if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
+        OSSafeReleaseNULL(fMmio); OSSafeReleaseNULL(fSurfMap); return false; }
+    fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
+    poolInit();
+    if (!fFirmwareDp && !fFirmwareUsbC) setProperty("built-in", kOSBooleanTrue);
+    if (fFirmwareDp || fFirmwareUsbC)
+        setProperty("PhxFBFirmwareRoute", fFirmwareDp ? "DisplayPort" : "USB-C");
+    setProperty("IOFBGammaWidth", 8ull, 32);
+    setProperty("IOFBGammaCount", 256ull, 32);
+    setProperty("DisplayGammaChannels", 3ull, 32);
+    setProperty("DisplayGammaEntryCount", 256ull, 32);
+    setProperty("DisplayGammaEntrySize", 1ull, 32);
+    publishMode();
+    fVblTimer = thread_call_allocate(vblFire, this);
+    vblStart();
+    static IOPMPowerState states[2] = {
+        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    registerPowerDriver(this, states, 2);
+    { extern void phxFbWakeInstall(void *); phxFbWakeInstall(this); }
+    phxHoldInit(this, kBootHoldSec);
+    phxAgdcInstall();
+    if (!gAliasSysctl) { for (auto *o : kFbOids) sysctl_register_oid(o); gAliasSysctl = true; }
+    PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,
+           (unsigned long long)fBase, fVblTimer ? "running" : "MISSING");
+    if (takeBootArming("phxfb-usbc-test")) {
+        const uint64_t apertureBase = childProp("phx-fb-aper-phys");
+        if (!apertureBase || fBase != apertureBase) {
+            PFBLOG("USB-C test skipped: firmware framebuffer does not start at the expected VRAM aperture");
+            return true;
+        }
+        PhxAMDFB *s = OSTypeAlloc(PhxAMDFB);
+        if (s && s->init(nullptr)) {
+            s->setHead(1, fBase + kHead1VramOff);
+            if (!s->attach(provider)) OSSafeReleaseNULL(s);
+            else if (!s->start(provider)) { s->detach(provider); OSSafeReleaseNULL(s); }
+        } else OSSafeReleaseNULL(s);
+        fSecond = s;
+        if (!s) PFBLOG("head 1 would not start: the panel alone");
+        if (s && (fFirmwareDp || fFirmwareUsbC)) {
+            fDpMonitor = thread_call_allocate(pollPrimaryConnection, this);
+            if (fDpMonitor) scheduleDpMonitor();
+        }
+    }
+    return true;
+}
+
+static int gFbWakes;
+static int sysctl_fbwake SYSCTL_HANDLER_ARGS {
+    int v = gFbWakes;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v) for (PhxAMDFB *fb : gFbSelf) if (fb) { fb->forceWake(); gFbWakes++; IOLog("PhxFB: wake forced (%d)\n", gFbWakes); }
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_wake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_fbwake, "I",
+            "write 1 after a system wake, once the GPU is up again: lets WindowServer back into the framebuffer");
+
+static int sysctl_primaryDpMode SYSCTL_HANDLER_ARGS {
+    PhxAMDFB *fb = gFbSelf[0];
+    if (!fb) return ENXIO;
+    int refresh = static_cast<int>(fb->primaryRefreshHz());
+    const int error = sysctl_handle_int(oidp, &refresh, 0, req);
+    if (error || !req->newptr) return error;
+    const IOReturn result = fb->adoptPrimaryDpMode(static_cast<uint32_t>(refresh));
+    if (result == kIOReturnSuccess) return 0;
+    return result == kIOReturnBadArgument ? EINVAL : EBUSY;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_primary_dp_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+            sysctl_primaryDpMode, "I", "publish the verified primary DisplayPort hardware mode in Hz");
+
+void phxFbWakeInstall(void *fb) {
+    if (gFbSelf[0]) return;
+    gFbSelf[0] = static_cast<PhxAMDFB *>(fb);
+    sysctl_register_oid(&sysctl__debug_phxfb_wake);
+    sysctl_register_oid(&sysctl__debug_phxfb_primary_dp_mode);
+}
+
+static int sysctl_fb1config SYSCTL_HANDLER_ARGS {
+    PhxAMDFB *fb = gFbSelf[1];
+    if (!fb) return ENXIO;
+    if (!req->newptr) { PhxFB1Config c = fb->config(); c.version = 1; return SYSCTL_OUT(req, &c, sizeof c); }
+    if (req->newlen != sizeof(PhxFB1Config)) return EINVAL;
+    PhxFB1Config *c = (PhxFB1Config *)IOMalloc(sizeof(PhxFB1Config));
+    if (!c) return ENOMEM;
+    int err = SYSCTL_IN(req, c, sizeof *c);
+    if (!err) { const IOReturn r = fb->applyConfig(*c); err = r == kIOReturnSuccess ? 0 : r == kIOReturnBadArgument ? EINVAL : ENXIO; }
+    IOFree(c, sizeof(PhxFB1Config));
+    return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb1_config, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_fb1config, "S,PhxFB1Config",
+            "head 1 (USB-C): the mode and EDID of the monitor user space has lit, or offline");
+static int sysctl_fb1power SYSCTL_HANDLER_ARGS {
+    int v = gFbSelf[1] ? (int)gFbSelf[1]->connPower() : -1;
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxfb1_power, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_fb1power, "I",
+            "head 1: the connection power WindowServer last asked for (0 = display sleep)");
+static bool gFb1Sysctl;
+static void phxFb1Install() { if (!gFb1Sysctl) { sysctl_register_oid(&sysctl__debug_phxfb1_config); sysctl_register_oid(&sysctl__debug_phxfb1_power); gFb1Sysctl = true; } }
+
+void PhxAMDFB::stop(IOService *provider)
+{
+    fStopping = true;
+    if (fDpMonitor) {
+        thread_call_cancel(fDpMonitor);
+        while (!thread_call_free(fDpMonitor)) {
+            thread_call_cancel(fDpMonitor);
+            IOSleep(5);
+        }
+        fDpMonitor = nullptr;
+    }
+    if (fSecond) { fSecond->terminate(kIOServiceRequired | kIOServiceSynchronous); OSSafeReleaseNULL(fSecond); }
+    if (fHead) {
+        if (gFbSelf[1] == this) gFbSelf[1] = nullptr;
+        if (gFb1Sysctl) { sysctl_unregister_oid(&sysctl__debug_phxfb1_config); sysctl_unregister_oid(&sysctl__debug_phxfb1_power); gFb1Sysctl = false; }
+    } else {
+        dbufStop();
+        if (gFbSelf[0] == this) {
+            gFbSelf[0] = nullptr;
+            sysctl_unregister_oid(&sysctl__debug_phxfb_primary_dp_mode);
+            sysctl_unregister_oid(&sysctl__debug_phxfb_wake);
+        }
+        phxAgdcRemove();
+        if (gAliasSysctl) { for (auto *o : kFbOids) sysctl_unregister_oid(o); gAliasSysctl = false; }
+    }
+    if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
+    gPhxFrameAbs[fHead] = 0;
+    if (fBacklight) { fBacklight->terminate(); OSSafeReleaseNULL(fBacklight); }
+    OSSafeReleaseNULL(fMmio);
+    OSSafeReleaseNULL(fAliasMap);
+    OSSafeReleaseNULL(fSurfMap);
+    OSSafeReleaseNULL(fVa);
+    poolFree();
+    if (fDbufLock) { IOLockFree(fDbufLock); fDbufLock = nullptr; }
+    IOFramebuffer::stop(provider);
+}
