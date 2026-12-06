@@ -27,7 +27,7 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | Feature | Status |
 | --- | --- |
 | Radeon 780M graphics | Metal acceleration through nullarc |
-| Full-size DisplayPort only | 4K60 with HiDPI at boot. Opt-in 4K144 with DSC on the tested AOC U27G4R |
+| Full-size DisplayPort only | 4K60 at boot. With the opt-in enabled, the AOC U27G4R automatically switches to 3840 × 2160 at 144 Hz with DSC after login and PhxBoot |
 | ARZOPA USB-C only | Automatic 1920×1080 at 144 Hz with Metal. Guarded fast switch verified about 27–31 seconds after cold boot |
 | DisplayPort and ARZOPA USB-C | Extended desktop at 4K60 and 1080p144 on the reference setup |
 | Ethernet | Both RTL8125 ports |
@@ -36,6 +36,10 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | Audio | Built-in analog jack and USB audio through the included AuBox xHCI fix on Tahoe build `25G342` |
 | Storage and USB | NVMe and USB peripherals |
 | S4 hibernate | Sleep and resume verified |
+
+The 4K144 startup switch was verified after reboot. The service also restored 4K60 for display and system sleep and reapplied 4K144 on wake. See [4K144 setup and verification](docs/DP144.md).
+
+On the full-size DisplayPort output, “Looks like 1920 × 1080” is HiDPI scaling of the 4K signal. The ARZOPA USB-C output has a native 1920 × 1080 mode with 60 Hz and 144 Hz options.
 
 ## Limitations
 
