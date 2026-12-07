@@ -19,7 +19,7 @@ To reproduce the stock Realtek Wi-Fi configuration from the tested SSD, run
 USB. The script downloads the pinned Wi-Fi bundles, verifies their checksums,
 and enables the tested OpenCore entries. Radeon 780M acceleration and ARZOPA
 refresh control require the macOS-side installation steps below. The EFI enables
-`PhxXhciKick.kext` with `phxkick=10000`. This build was tested with a
+`PhxXhciKick.kext` with `phxkick=10000` if USB device latency (mice as example) is too much, reduce the value to 5000(5ms) or lower. This build was tested with a
 **WD Blue SN580 1 TB** SSD, so the EFI omits NVMeFix. If you use a different
 NVMe SSD, add [NVMeFix](https://github.com/acidanthera/NVMeFix) and enable it
 under OpenCore’s `Kernel → Add` after Lilu.
