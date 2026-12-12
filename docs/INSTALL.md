@@ -66,7 +66,7 @@ and test booting the SSD directly. Keep the recovery USB available.
 
 OpenCore reapplies the configured `boot-args`, `csr-active-config` and
 `phxfb-usbc-test`. The reference EFI enables `PhxXhciKick.kext` with
-`phxkick=10000` and keeps `UEFI/Output/Resolution=Max` for 4K DisplayPort.
+`phxkick=5000` and keeps `UEFI/Output/Resolution=Max` for 4K DisplayPort.
 The reference SSD is a **WD Blue SN580 1 TB** and was tested without NVMeFix.
 For a different NVMe SSD, copy [NVMeFix](https://github.com/acidanthera/NVMeFix)
 to `EFI/OC/Kexts` and enable it under `Kernel → Add` after Lilu before
@@ -91,7 +91,11 @@ configured by the EFI. Choose the `PhxGPU` directory before running the commands
   [nullarc 0.4.0-alpha release](https://github.com/luuumi-dev/nullarc/releases/tag/v0.4.0-alpha)
   and use it to start. The reference SSD uses a locally rebuilt Metal plugin
   and a patched RADV library. See [the RADV build notes](RADV-FIX.md) for the
-  patch and build provenance.
+  patch and build provenance. For a build from source, apply the
+  [IOSurface cache patch](../patches/nvmtl-iosurface-cache.patch) to
+  `src/nmplugin/NVMTLDevice.m` before rebuilding the Metal plugin. Use the
+  resulting bundle with its matching RADV library. Updating only the EFI
+  leaves the installed Metal plugin in place.
 
 ```bash
 phxgpu="/path/to/extracted/PhxGPU"

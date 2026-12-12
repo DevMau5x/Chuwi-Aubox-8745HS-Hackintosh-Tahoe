@@ -122,8 +122,9 @@ What we tried, what worked, and why — so you don't repeat the dead ends.
   bring-up hung and latched itself off). Keep `wujiexhci=1`.
 
 ## CPU / power
-- `AMDRyzenCPUPowerManagement` + `ryzenidle=1` tested then **REMOVED** (no USB-audio benefit, caused
-  issues; dummy PM is stable). **Do NOT add `SMCAMDProcessor`** — page-faults in `start()` (kernel panic).
+- `AMDRyzenCPUPowerManagement` 0.7.2 was re-enabled with `ryzenidle=1` omitted. The kext loaded
+  and matched the CPU on the reference AuBox. Earlier, the kext with `ryzenidle=1` caused issues
+  and gave no USB-audio benefit. The separate `SMCAMDProcessor` plugin previously panicked in `start()`.
 - Benchmark (idle, 400M-iter sqrt loop): baseline single ~2.77 s / 16-thread ~2.87 s; with PM kext
   single ~2.95 s / 16-thread ~2.81 s → within run variance, no regression. (A run during YouTube
   playback showed ~13% slower — that was video load, not the kext.)

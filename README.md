@@ -19,7 +19,7 @@ To reproduce the stock Realtek Wi-Fi configuration from the tested SSD, run
 USB. The script downloads the pinned Wi-Fi bundles, verifies their checksums,
 and enables the tested OpenCore entries. Radeon 780M acceleration and ARZOPA
 refresh control require the macOS-side installation steps below. The EFI enables
-`PhxXhciKick.kext` with `phxkick=10000` if USB device latency (mice as example) is too much, reduce the value to 5000(5ms) or lower. This build was tested with a
+`PhxXhciKick.kext` with `phxkick=5000` (5 ms), matching the reference SSD. This build was tested with a
 **WD Blue SN580 1 TB** SSD, so the EFI omits NVMeFix. If you use a different
 NVMe SSD, add [NVMeFix](https://github.com/acidanthera/NVMeFix) and enable it
 under OpenCore’s `Kernel → Add` after Lilu.
@@ -36,8 +36,12 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | Stock RTL8852BE Wi-Fi | WPA2-Personal connection verified with AirPort_RTW89 0.7.1 on the test machine |
 | Stock Realtek Bluetooth | Pairing and audio playback through a Bluetooth speaker verified on Tahoe 26.7.3 (`25G342`) |
 | Audio | Built-in analog jack and USB audio through the included AuBox xHCI fix on Tahoe build `25G342` |
+| Ryzen CPU power management | AMDRyzenCPUPowerManagement 0.7.2 loaded and matched the CPU after reboot |
 | Storage and USB | NVMe and USB peripherals |
 | S4 hibernate | Sleep and resume verified |
+
+The bundled PhxAccel also includes the reference SSD's fix for a 1080p
+DisplayPort signal whose firmware framebuffer advertises a larger surface.
 
 The 4K144 startup switch was verified after reboot. The service also restored 4K60 for display and system sleep and reapplied 4K144 on wake. See [4K144 setup and verification](docs/DP144.md).
 
@@ -60,7 +64,26 @@ See [build provenance and validation](docs/VCN.md).
 | USB audio compatibility | The xHCI fix is verified on the AuBox with Tahoe build `25G342` and the ADAM Audio D3V. Other speakers and macOS builds need testing |
 | Wi-Fi WPA3 and AirDrop | WPA3-only join unverified. AirDrop is unavailable in this configuration |
 | Hardware video decoding | VCN-capable kernel driver included. VCN bring-up and hardware decoding on the AuBox are still pending |
-| Display power cycling | Repeated off/on cycles can crash WindowServer. See the sleep notes for the workaround |
+| Display power cycling | Earlier repeated off/on cycles could crash WindowServer. Repeat-cycle stability with the updated Metal plugin is unverified |
+
+## Ryzen CPU power management
+
+The EFI enables AMDRyzenCPUPowerManagement 0.7.2 from [QiRanChenk's 8745HS EFI](https://github.com/QiRanChenk/MECHREVO-WUJIE15XA-8745HS-Hackintosh/tree/1ad2513d9c6e876b68393867e61caa4246232c00).
+The kext loaded and matched the CPU after reboot on the reference AuBox.
+The EFI omits `ryzenidle=1` for this trial. Power savings and sleep behavior
+with the kext still need testing. See the [CPU and power notes](docs/NOTES.md#cpu--power).
+
+## WindowServer memory fix
+
+The reference SSD uses a patched NVMTLDriver that limits the IOSurface
+backing cache to 128 MiB and 128 entries per device. The old cache could
+keep two backings for the same IOSurface alive indefinitely. The regression
+test reproduced that retention with the old driver and passed with the
+patched driver. The patched driver also passed 600 GPU readback rounds.
+
+The patch applies to the macOS-side Metal plugin, which is installed
+separately from OpenCore. See the
+[installation notes](docs/INSTALL.md#3-install-radeon-780m-metal).
 
 ## Bluetooth on macOS Tahoe
 
@@ -76,7 +99,8 @@ The included EFI enables the xHCI work-loop fix for **macOS 26.7.3
 (`25G342`)** on the AuBox. It services isochronous completions before the
 audio queue drains. It applies at the USB controller and has no speaker
 vendor or product ID restriction. Keep the included `PhxXhciKick.kext` and
-the reference `phxkick=10000` and `wujiexhci=1` boot arguments.
+the reference `phxkick=5000` and `wujiexhci=1` boot arguments. The
+current Tahoe patch services ring 2 only when events are ready.
 
 The ADAM Audio D3V played cleanly through both direct USB-C and USB-A
 with a USB-C adapter. The USB-A hardware trace recorded zero ring

@@ -16,7 +16,7 @@ This snapshot bundles third-party binaries for reproducibility. All rights remai
 | RealtekBluetoothFirmware 1.0.0 | [Nguyen12345tt, tagged source](https://github.com/Nguyen12345tt/RealtekBluetoothFirmware/tree/1.0.0) | GPL-3.0-only and the bundled Realtek firmware license |
 | BlueToolFixup 2.7.2 | [Acidanthera BrcmPatchRAM, tagged source](https://github.com/acidanthera/BrcmPatchRAM/tree/2.7.2) | GPL-2.0 |
 | SimpleHDA | laobamac/SimpleHDA | per repo |
-| AMDRyzenCPUPowerManagement | trulyspinach/SMCAMDProcessor | GPL-3.0 |
+| AMDRyzenCPUPowerManagement 0.7.2 | [trulyspinach/SMCAMDProcessor](https://github.com/trulyspinach/SMCAMDProcessor/tree/029ef3a), with [QiRanChenk's modifications](https://github.com/QiRanChenk/MECHREVO-WUJIE15XA-8745HS-Hackintosh/tree/1ad2513d9c6e876b68393867e61caa4246232c00/patches) | [BSD-3-Clause](LICENSES/SMCAMDProcessor-BSD-3-Clause.txt) with upstream patch attribution |
 | USBToolBox / UTBDefault | USBToolBox | per repo |
 | PhxXhciKick | kevin8717/TongFang-7840HS-Hackintosh | per repo |
 | WujieXhciIntx | QiRanChenk/MECHREVO | MIT |
@@ -28,7 +28,8 @@ The merged PhxAccel and PhxBringup in this repo combine the above patches.
 See [the hardware notes](docs/NOTES.md) for provenance. The
 [AuBox framebuffer patch](patches/phxaccel-aubox-display.patch) applies to the
 reference PhxAccel source at commit `1870c02` and is distributed under the
-same PhxAccel license.
+same PhxAccel license. The [NVMTL IOSurface cache patch](patches/nvmtl-iosurface-cache.patch)
+is distributed under the NVMTL license.
 The [VCN notes](docs/VCN.md) pin the PhxBringup source and record the
 AuBox patches. The VCN verification script changes are MIT, with upstream
 copyright held by QiRanChenk.

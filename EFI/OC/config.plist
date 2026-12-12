@@ -585,6 +585,24 @@
 			</dict>
 			<dict>
 				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>AMDRyzenCPUPowerManagement.kext</string>
+				<key>Comment</key>
+				<string>AMD P-state control (QiRanChenk 8745HS EFI, 0.7.2)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/AMDRyzenCPUPowerManagement</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
 				<string>Any</string>
 				<key>BundlePath</key>
 				<string>AirportRTW.kext</string>
@@ -1824,7 +1842,7 @@
 				<key>Base</key>
 				<string></string>
 				<key>Comment</key>
-				<string>AuBox 25G342 test: service the isochronous event ring on the work loop</string>
+				<string>AuBox 25G342 test: service ring 2 only when events are ready</string>
 				<key>Count</key>
 				<integer>1</integer>
 				<key>Enabled</key>
@@ -1842,7 +1860,13 @@
 				xBBIg8QIW0FeQV9dw1VIieVBV0FWQVVBVFNIgezIAAAA
 				SYn2SIn7SIsFG/oCAEiLAEiJRdDov1i4/YnBsAGEyQ+F
 				cgMAAIuLsAIAAIP5AQ+FYwMAAEiLu1AOAABIiwf/kGAB
-				AABIi7tQDgAASIsH/5BoAQAAhMAPhDkDAAA=
+				AABIi7tQDgAASIsH/5BoAQAAhMAPhDkDAABIiZ1A////
+				SIubEA8AADH/6BfRWv2JhTz///9Iid/oWala/UiNlRD/
+				//9IxwIAAAAAvwoAAAC+QEIPAOgsIkP96Ec6W/1IiYUg
+				////6EvRWv2D+AF1DOhB2Vr9SImFIP///0iNlUz////H
+				AggAAAAxwEiNtVD///9IiQZIiUYISIlGEEiJRhhIiUYg
+				SIlGKEiJRjBIiUY4SIlGQEiJRkhIiUZQSIlGWEiJRmBI
+				iUZoSIlGcEiJRnhIi51A////
 				</data>
 				<key>Identifier</key>
 				<string>com.apple.driver.usb.AppleUSBXHCI</string>
@@ -1868,7 +1892,13 @@
 				xBBIg8QIW0FeQV9dw1VIieVBV0FWQVVBVFNIgezIAAAA
 				SYn2SIn7SIsFG/oCAEiLAEiJRdDov1i4/YnBsAGEyQ+F
 				cgMAAIuLsAIAAIP5AQ+FYwMAAEiLu1AOAABIiwf/kGAB
-				AABIi7tQDgAASIsH/5BoAQAAhMBmDx9EAAA=
+				AABIi7tQDgAASIsH/5BoAQAAhMBBiMUPHwBIiZ1A////
+				SIubEA8AADH/6BfRWv2JhTz///9Iid/oWala/UiNlRD/
+				//9IxwIAAAAAvwoAAAC+QEIPAOgsIkP96Ec6W/1IiYUg
+				////6EvRWv2D+AF1DOhB2Vr9SImFIP///0iNlUz////H
+				AggAAABIi51A////SIu7UA4AAItXYA+3wsHgBEgDRzCL
+				QAzRyDHQeRFFhO11DMaFKP///wDpWAIAADHASI29UP//
+				/0iJ/moQWfNIq0iNlUz///+Q
 				</data>
 				<key>ReplaceMask</key>
 				<data>
@@ -2074,7 +2104,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>-v keepsyms=1 revpatch=cpuname,sbvmm ipc_control_port_options=0 -amfipassbeta amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 alcid=21 phxkick=10000 wujiexhci=1 -owlyeb1off shda-lang=en</string>
+				<string>-v keepsyms=1 revpatch=cpuname,sbvmm ipc_control_port_options=0 -amfipassbeta amfi=0x80 amfi_get_out_of_my_way=0x1 phxdebug=1 alcid=21 wujiexhci=1 -owlyeb1off shda-lang=en phxkick=5000</string>
 				<key>csr-active-config</key>
 				<data>
 				fwgAAA==

@@ -394,6 +394,7 @@ class PhxAMDFB : public IOFramebuffer {
     }
     bool startSecond(IOService *provider);
     bool tryUsbCPrimaryMode();
+    void adoptFirmwareFhdDpGeometry();
 
     // The firmware lit the panel at its native refresh, which the VBL timer and the mode must report: they said 60 Hz while
     // the panel scanned at 120 (OTG frame counter: 392 frames in 3.28 s), and WindowServer composited at 60 fps (2026-10-20).
@@ -1121,6 +1122,58 @@ static bool takeBootArming(const char *variable)
     return armed && !stuck;
 }
 
+// The boot console can advertise a larger surface than the FHD signal.
+// Keep the firmware allocation and stride, but expose a 1:1 active rectangle.
+void PhxAMDFB::adoptFirmwareFhdDpGeometry()
+{
+    constexpr uint32_t width = 1920, height = 1080;
+    constexpr uint32_t active = (width << 16) | height;
+    constexpr uint32_t viewport = (height << 16) | width;
+    constexpr uint32_t lock = 0x504a;
+    if (!fFirmwareDp || !fMmio || fMmio->getLength() < (0x570fu + 1) * 4 ||
+        fWidth < width || fHeight < height || (fWidth == width && fHeight == height) ||
+        (fRowBytes & 3) || fRowBytes < width * 4 ||
+        (mmio(0x56cc) & 0x10001) != 0x10001 ||
+        (mmio(0x570f) & 0x3fff3fff) != active ||
+        mmio(0x4fea) != 2199 || mmio(0x4fef) != 1124 ||
+        mmio(phxdp::scanout::kOdmSources) != 0xfff00000 || (mmio(0x5712) & 1) ||
+        (mmio(kHubpTiling) & 0x1f) ||
+        ((mmio(kHubpPitch) & 0x3fff) + 1 != fRowBytes / 4) ||
+        (mmio(lock) & 0x101))
+        return;
+
+    constexpr struct { uint32_t reg, mask, value; } fields[] = {
+        {0x3aa9, 0x3fff3fff, 0}, {0x3aaa, 0x3fff3fff, viewport},
+        {0x3aad, 0x3fff3fff, 0}, {0x3aae, 0x3fff3fff, viewport},
+        {0x41bb, 7, 0}, {0x41d1, 0x3fff3fff, 0},
+        {0x41d2, 0x3fff3fff, viewport}, {0x41d3, 0x3fff3fff, viewport},
+    };
+    constexpr unsigned count = sizeof(fields) / sizeof(fields[0]);
+    uint32_t saved[count];
+    mmioW(lock, 1);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &field = fields[i];
+        saved[i] = mmio(field.reg);
+        mmioW(field.reg, (saved[i] & ~field.mask) | field.value);
+    }
+    mmioW(lock, 0);
+
+    bool applied = true;
+    for (const auto &field : fields)
+        applied &= (mmio(field.reg) & field.mask) == field.value;
+    if (!applied) {
+        mmioW(lock, 1);
+        for (unsigned i = 0; i < count; ++i)
+            mmioW(fields[i].reg, saved[i]);
+        mmioW(lock, 0);
+        PFBLOG("DisplayPort FHD geometry did not latch; restored firmware geometry");
+        return;
+    }
+    fWidth = width;
+    fHeight = height;
+    PFBLOG("DisplayPort FHD: publishing 1920x1080 with firmware row bytes %u", fRowBytes);
+}
+
 // One-shot hardware trial for the ARZOPA on OTG0/DIG3. Keep the firmware's
 // linear surface address and stride so the boot console remains backed by
 // the same memory. Publish new geometry only after the hardware settles.
@@ -1388,6 +1441,7 @@ bool PhxAMDFB::start(IOService *provider)
         fFirmwareDp = dig1 && !dig3 && (mmio(kDpHpd) & kHpdSense);
         fFirmwareUsbC = dig3 && !dig1 && (mmio(kUsbCHpd) & kHpdSense);
     }
+    adoptFirmwareFhdDpGeometry();
     if (fFirmwareDp && fWidth == 3840 && fHeight == 2160 && fHTotal == 4160 && fVTotal == 2222 &&
         fRefreshMilliHz >= 138000 && fRefreshMilliHz <= 150000 &&
         fMmio->getLength() >= (phxdp::scanout::kLastRegister + 1) * 4u) {
