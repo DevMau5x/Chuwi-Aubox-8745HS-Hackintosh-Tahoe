@@ -1110,11 +1110,48 @@ static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l1
 extern volatile uint64_t gPhxVblSeq[];
 static int gIopVsync = 0;   // phxboot turns it on once the panel is armed
 static SInt64 gCntIopVsyncWaits, gCntIopVsyncLate;
+extern uint64_t gPhxLatchedSubmission;
+extern bool phxTrySampleSubmission(IOService *, uint64_t);
+static int gIopLatch = 1, gIopLatchOnDemand = 1, gIopBlankScan = 0;
+static SInt64 gIopLatchHits, gIopBlankSamples;
+static SInt64 gIopLatchSamples, gIopLatchUsSum, gIopBackUsSum, gIopBgraPitch;
+
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
     if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
     unsigned head = 0;
-    if (!gIopVsync || !fIopVblSeq || !NVAccel::gAccel || !NVAccel::gAccel->pipeFramebuffer(this, &head) || !gPhxFrameAbs[head]) return true;
+    if (!gIopVsync || !NVAccel::gAccel) return true;
+    IOService *fb = NVAccel::gAccel->pipeFramebuffer(this, &head);
+    if (!fb || !gPhxFrameAbs[head]) return true;
+    if (gIopLatch && fIopFlipSubmitted) {
+        const uint64_t elapsed = mach_absolute_time() - fIopFlipSubmitted;
+        bool latched = __atomic_load_n(&gPhxLatchedSubmission, __ATOMIC_ACQUIRE) == fIopFlipSubmitted;
+        if (!latched && !head && gIopLatchOnDemand && elapsed < 2 * gPhxFrameAbs[head]) {
+            if (phxTrySampleSubmission(fb, fIopFlipSubmitted)) {
+                OSAddAtomic64(1, &gIopLatchHits);
+                latched = true;
+            } else {
+                // The timer may have observed this submission during our try-lock.
+                latched = __atomic_load_n(&gPhxLatchedSubmission, __ATOMIC_ACQUIRE) == fIopFlipSubmitted;
+            }
+        }
+        if (latched) {
+            uint64_t ns;
+            absolutetime_to_nanoseconds(elapsed, &ns);
+            OSAddAtomic64(1, &gIopLatchSamples);
+            OSAddAtomic64(ns / 1000, &gIopLatchUsSum);
+            fIopFlipSubmitted = fIopVblSeq = 0;
+            return true;
+        }
+        if (elapsed < 2 * gPhxFrameAbs[head]) {
+            OSAddAtomic64(1, &gCntIopVsyncWaits);
+            return false;
+        }
+        // During modesets or a stalled latch, use the existing bounded VBL
+        // fallback. dbufBack still checks hardware before reusing a surface.
+        fIopFlipSubmitted = 0;
+    }
+    if (!fIopVblSeq) return true;
     if (__atomic_load_n(&gPhxVblSeq[head], __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
     if (mach_absolute_time() - gIopLastAbs[head] > 2 * gPhxFrameAbs[head]) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
     OSAddAtomic64(1, &gCntIopVsyncWaits);
@@ -1135,6 +1172,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOService *fb = a ? a->pipeFramebuffer(this, &head) : nullptr;
     if (!fb) NVIOP_FAIL(kIOReturnNotAttached, "no accelerator, or pipe %p drives a framebuffer that is none of ours", this);
 
+    fIopFlipSubmitted = 0;
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
@@ -1206,17 +1244,23 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     bool dbuf = false;
     const OSSymbol *symFlip = nullptr;
     if (fb->metaCast("PhxAMDFB")) {
+        if (s && !l10r && pitch == q.pitch) OSAddAtomic64(1, &gIopBgraPitch);
+        const uint64_t backStart = mach_absolute_time();
+        symFlip = OSSymbol::withCStringNoCopy(PHX_FN_SCANOUT_FLIP);
         const OSSymbol *symBack = OSSymbol::withCStringNoCopy(PHX_FN_SCANOUT_BACK);
-        const IOReturn br = symBack ? fb->callPlatformFunction(symBack, false, &bq, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        const IOReturn br = symBack && symFlip ? fb->callPlatformFunction(symBack, false, &bq, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         if (symBack) symBack->release();
+        uint64_t backNs;
+        absolutetime_to_nanoseconds(mach_absolute_time() - backStart, &backNs);
+        OSAddAtomic64(backNs / 1000, &gIopBackUsSum);
+        if (br != kIOReturnSuccess && symFlip) { symFlip->release(); symFlip = nullptr; }
         if (br == kIOReturnSuccess) {
-            symFlip = OSSymbol::withCStringNoCopy(PHX_FN_SCANOUT_FLIP);
             const bool fits = bq.kva && bq.pitch == q.pitch && bq.width == q.width && bq.height == q.height &&
                               !(((uintptr_t)bq.kva) & 15);
             if (fits && symFlip) { q.kva = bq.kva; dbuf = true; }
             else if (symFlip) fb->callPlatformFunction(symFlip, false, nullptr, nullptr, nullptr, nullptr);   // let it go
             if (!dbuf && symFlip) { symFlip->release(); symFlip = nullptr; }
-        } else if (br == kIOReturnBusy) {
+        } else if (br != kIOReturnUnsupported) {
             // the previous flip never latched: the other surface may still be on the panel, so this frame is dropped
             // (the panel keeps the last one) rather than written over what is being scanned
             return kIOReturnSuccess;
@@ -1251,7 +1295,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
     const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
     const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
-    for (unsigned y = 0; y < h; y++) {
+    // Equal full strides permit one streaming pass, including the l10r conversion.
+    // The existing source and scanout geometry checks cover the full extent.
+    const bool linear = sse && pitch == q.pitch && pitch >= 64 && !(pitch & 63);
+    if (linear) nvIopRowSSE((const void *)src, (void *)(uintptr_t)d, (unsigned long)pitch * h, l10r);
+    for (unsigned y = 0; !linear && y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         unsigned x = 0;
@@ -1283,8 +1331,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     }
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
     if (dbuf) {   // the frame is complete in the back surface: point the scan-out at it (latched at the next vblank)
-        fb->callPlatformFunction(symFlip, false, &bq, nullptr, nullptr, nullptr);
+        const IOReturn flip = fb->callPlatformFunction(symFlip, false, &bq, nullptr, nullptr, nullptr);
         symFlip->release();
+        if (flip != kIOReturnSuccess) {
+            OSAddAtomic64(1, &gCntIopFail);
+            return kIOReturnSuccess;   // drop this transaction; the panel keeps its previous image
+        }
+        fIopFlipSubmitted = bq.allocationCookie;
     }
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq[head], __ATOMIC_ACQUIRE);
     {
@@ -1296,6 +1349,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
+    const bool startupSample = n <= 3 || n == 600 || nh == 0;
+    if (!startupSample && !gIopBlankScan) return kIOReturnSuccess;
+    OSAddAtomic64(1, &gIopBlankSamples);
     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
     for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
         unsigned sx = (w * (2 * j + 1)) / 16; if (sx >= spr) sx = spr - 1;
@@ -1304,7 +1360,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (v != first) varied++;
     }
     if (!varied) OSAddAtomic64(1, &gCntIopBlank);
-    if ((n <= 3 || n == 600 || nh == 0) && gIopK6Logs < 12) {
+    if (startupSample && gIopK6Logs < 12) {
         OSIncrementAtomic(&gIopK6Logs);
         ALOG("iop: K6 transaction #%lld (head %u #%lld) on the panel: %ux%u pitch %u from %s — 64 samples: nonzero %u varied %u", (long long)n, head, (long long)nh, w, h, pitch,
              fromRes ? "our VRAM resource" : "the IOSurface's memory", nz, varied);
@@ -1382,11 +1438,20 @@ NVACCEL_CNT(nvaccel_iop_fail,         gCntIopFail,        "K3: transactions refu
 NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with no plane (gamma/options only)");
 NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
 NVACCEL_CNT(nvaccel_iop_src_surf,     gCntIopSrcSurf,     "K3: frames sourced from the IOSurface memory");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_blank_scan, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopBlankScan, 0, "sample every copied frame for blank-frame diagnostics; 0 samples startup only");
+NVACCEL_CNT(nvaccel_iop_blank_samples, gIopBlankSamples, "copied frames sampled for the blank-frame diagnostic");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_latch_on_demand, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopLatchOnDemand, 0, "allow a completion query to sample the outstanding primary Phoenix flip");
+NVACCEL_CNT(nvaccel_iop_latch_on_demand_hits, gIopLatchHits, "latches first observed by a completion query");
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
 static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_bench, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopBench, 0, "1 = time a read-only pass over the next copied frame's source (nvaccel_iop_read_us)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_sse, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopSse, 0, "1 = copy frames with SSE4.1 streaming loads (fast from write-combined surfaces), 0 = 8-byte loads (default until proven)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_hw_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopLatch, 0, "use Phoenix flip-pending state for double-buffer transaction completion");
+NVACCEL_CNT(nvaccel_iop_latch_samples, gIopLatchSamples, "transactions observed latched by the completion check");
+NVACCEL_CNT(nvaccel_iop_latch_us_sum, gIopLatchUsSum, "microseconds from flip request return to observation of latch");
+NVACCEL_CNT(nvaccel_iop_back_us_sum, gIopBackUsSum, "microseconds acquiring Phoenix back buffers, including unsuccessful attempts");
+NVACCEL_CNT(nvaccel_iop_bgra_pitch, gIopBgraPitch, "IOSurface transactions matching scanout BGRA format and stride; backing eligibility untested");
 NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: microseconds to read one frame's source");
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
@@ -1553,6 +1618,15 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_phase_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_vsync);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_vsync_waits);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_vsync_late);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_hw_latch);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank_scan);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank_samples);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_latch_on_demand);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_latch_on_demand_hits);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_latch_samples);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_latch_us_sum);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_back_us_sum);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_bgra_pitch);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_novram); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_stale);

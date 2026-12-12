@@ -40,6 +40,7 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 
 // early and re-armed for its deadline from there, each stage with an eighth of the previous slop, until less than
 // 50 us remain (debug.phxfb_vbl_staged, 0 = one plain deadline). The lateness of each tick is summed for the
 // measurements, and nvrm-accel.cpp times its presents against the last tick (gPhxVblLastAbs, gPhxFrameAbs).
+uint64_t gPhxLatchedSubmission;   // primary Phoenix double buffer only
 static int gVblStaged = 1;
 static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax;
 // Per head (IOFBDependentIndex; the accelerator has room for five): the panel is head 0, the HDMI port head 1.
@@ -357,7 +358,7 @@ class PhxAMDFB : public IOFramebuffer {
             OSAddAtomic64(us, &gVblLateUsSum);
             if (us > gVblLateUsMax) gVblLateUsMax = us;
         }
-        if (!hd) OSAddAtomic64(1, &gVblN);
+        if (!hd) { me->sampleFlipLatch(); OSAddAtomic64(1, &gVblN); }
         gPhxVblLastAbs[hd] = due ? due : at;   // the vblank this tick stands for
         __atomic_add_fetch(&gPhxVblSeq[hd], 1, __ATOMIC_RELEASE);
         for (const Irq &q : me->fVbl) {
@@ -366,7 +367,9 @@ class PhxAMDFB : public IOFramebuffer {
         }
         uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
         const uint64_t now = mach_absolute_time();
-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        // Keep the established phase if the host misses one or more periods.
+        me->fVblNext = due && now >= due ? due + ((now - due) / period + 1) * period
+                                         : (due ? due : now) + period;
         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
         thread_call_enter_delayed(me->fVblTimer, gVblStaged ? me->fVblNext - lead : me->fVblNext);
     }
@@ -863,6 +866,18 @@ public:
         }
         return v;
     }
+    uint64_t fFlipSubmitted = 0;   // guarded by fDbufLock
+    bool sampleFlipLatch(uint64_t expected = 0) {
+        if (fHead || !fDbufLock || !IOLockTryLock(fDbufLock)) return false;
+        const bool latched = fFlipSubmitted && (!expected || expected == fFlipSubmitted) &&
+            fDbufOn && fOnline && fMmio && !flipPending();
+        if (latched) {
+            __atomic_store_n(&gPhxLatchedSubmission, fFlipSubmitted, __ATOMIC_RELEASE);
+            fFlipSubmitted = 0;
+        }
+        IOLockUnlock(fDbufLock);
+        return latched;
+    }
     bool waitFlipLatched() {
         if (!flipPending()) return true;
         const uint64_t t0 = mach_absolute_time();
@@ -993,7 +1008,10 @@ public:
         IOReturn result = kIOReturnSuccess;
         if (r && r->version == NVRM_VRAM_ABI_VERSION && fDbufOn && r->flags < 2 && r->flags != fFront) {
             __asm__ __volatile__("sfence" ::: "memory");
-            if (hubpPoint(r->flags)) OSAddAtomic64(1, &gDbufFlips);
+            if (hubpPoint(r->flags)) {
+                r->allocationCookie = fFlipSubmitted = mach_absolute_time();
+                OSAddAtomic64(1, &gDbufFlips);
+            }
             else result = kIOReturnBusy;
         }
         IOLockUnlock(fDbufLock);
@@ -1030,6 +1048,9 @@ public:
 };
 
 OSDefineMetaClassAndStructors(PhxAMDFB, IOFramebuffer)
+
+
+
 
 // The panel's brightness as a display parameter. IOGraphics looks for parameter handlers under the framebuffer, and
 // takes a built-in TFT panel for a backlit one (AppleBacklightDisplay) only while a service named "backlight" exists.
@@ -1312,6 +1333,19 @@ bool PhxAMDFB::tryUsbCPrimaryMode()
 }
 
 static PhxAMDFB *gFbSelf[2];
+// Completion callbacks can overlap stop(). Unpublish before draining readers
+// so a callback can never reach the released MMIO mapping or back-buffer lock.
+static PhxAMDFB *gLatchTarget;
+static unsigned gLatchReaders;
+bool phxTrySampleSubmission(IOService *service, uint64_t expected) {
+    if (!expected || __atomic_load_n(&gLatchTarget, __ATOMIC_SEQ_CST) != service) return false;
+    __atomic_add_fetch(&gLatchReaders, 1, __ATOMIC_SEQ_CST);
+    PhxAMDFB *target = __atomic_load_n(&gLatchTarget, __ATOMIC_SEQ_CST);
+    const bool latched = target && target == service && target->sampleFlipLatch(expected);
+    __atomic_sub_fetch(&gLatchReaders, 1, __ATOMIC_SEQ_CST);
+    return latched;
+}
+
 static void phxFb1Install();
 
 // Head 1: created by head 0's start, attached to the same PCI device. It starts with nothing connected.
@@ -1528,6 +1562,7 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_primary_dp_mode, CTLTYPE_INT | CTLFLAG_RW | 
 void phxFbWakeInstall(void *fb) {
     if (gFbSelf[0]) return;
     gFbSelf[0] = static_cast<PhxAMDFB *>(fb);
+    __atomic_store_n(&gLatchTarget, gFbSelf[0], __ATOMIC_SEQ_CST);
     sysctl_register_oid(&sysctl__debug_phxfb_wake);
     sysctl_register_oid(&sysctl__debug_phxfb_primary_dp_mode);
 }
@@ -1558,6 +1593,9 @@ static void phxFb1Install() { if (!gFb1Sysctl) { sysctl_register_oid(&sysctl__de
 void PhxAMDFB::stop(IOService *provider)
 {
     fStopping = true;
+    PhxAMDFB *target = this;
+    if (__atomic_compare_exchange_n(&gLatchTarget, &target, nullptr, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        while (__atomic_load_n(&gLatchReaders, __ATOMIC_SEQ_CST)) IOSleep(1);
     if (fDpMonitor) {
         thread_call_cancel(fDpMonitor);
         while (!thread_call_free(fDpMonitor)) {
