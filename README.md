@@ -38,7 +38,31 @@ under OpenCore’s `Kernel → Add` after Lilu.
 | Audio | Built-in analog jack and USB audio through the included AuBox xHCI fix on Tahoe build `25G342` |
 | Ryzen CPU power management | AMDRyzenCPUPowerManagement 0.7.2 loaded and matched the CPU after reboot |
 | Storage and USB | NVMe and USB peripherals |
-| S4 hibernate | Sleep and resume verified |
+| S4 hibernate | Session restore verified with standard power and with USB-C power plus ARZOPA USB-C video, including full power removal |
+
+### USB-C sleep and wake
+
+On the AuBox 8745HS running Tahoe 26.7.3, the saved desktop returned at
+1920×1080 and 144 Hz after both cables were disconnected. The test used
+a dedicated USB-C power supply and a separate USB-C video cable to the
+ARZOPA. Wi-Fi needed a manual off/on toggle during this test.
+
+Use Apple menu → Sleep with hibernatemode 25. Wait until the computer
+has fully powered off before unplugging it. Reconnect both cables to the
+same ports, then power on. The screen may take a few seconds to return.
+
+This requires the installed Phx wake service and AuBox display runtime.
+Copying the EFI partition alone does not install macOS services. The
+[USB-C startup script](tools/aubox-displays/usb-c-primary.sh) now recognizes
+the four-lane HBR link seen on resume as well as HBR2. The earlier failed
+restore and the limited number of full disconnect tests mean you should
+save work before travel.
+
+For an existing AuBox installation, run `sudo bash scripts/install-s4.sh`
+from this checkout and restart. This updates the USB-C script and installs
+the Realtek Wi-Fi helper. It checks for a disconnected DHCP interface
+after boot or wake and attempts one power cycle if Wi-Fi is enabled.
+Automatic Wi-Fi recovery still needs confirmation on hardware.
 
 The bundled PhxAccel also includes the reference SSD's fix for a 1080p
 DisplayPort signal whose firmware framebuffer advertises a larger surface.

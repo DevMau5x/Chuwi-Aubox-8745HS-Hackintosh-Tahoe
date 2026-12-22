@@ -26,6 +26,7 @@ mutated=0
 encoder_touched=0
 firmware_notified=0
 link_retraining=0
+firmware_rate=14
 desktop_online=0
 lock_held=0
 lock=/private/var/run/aubox-usbc-menu.lock
@@ -63,8 +64,8 @@ cleanup() {
             wait_stream 0 || failed=1
         fi
         if (( link_retraining )); then
-            "$tool" dptrain 4 0x14 || failed=1
-            if ! [[ $("$tool" aux rd 0x100 2) =~ ^14[[:space:]]84[[:space:]]*$ ]]; then
+            "$tool" dptrain 4 "0x${firmware_rate}" || failed=1
+            if ! [[ $("$tool" aux rd 0x100 2) =~ ^${firmware_rate}[[:space:]]84[[:space:]]*$ ]]; then
                 echo "Could not verify the restored firmware link rate." >&2
                 failed=1
             fi
@@ -101,6 +102,7 @@ trap stop_for_shutdown TERM
 dry_run=0
 case "${1:-}" in
     --dry-run) dry_run=1 ;;
+    --wake-hbr) [[ $EUID -eq 0 ]] || exit 2; firmware_rate=0a ;;
     --startup) [[ $EUID -eq 0 ]] ;;
     *) exit 2 ;;
 esac
@@ -138,9 +140,10 @@ exec >>/var/log/aubox-usbc-primary.log 2>&1
 echo "== $(date '+%F %T') USB-C-only 144 Hz startup"
 [[ $(/usr/bin/python3 "$here/display-topology.py") == usb-c-primary ]]
 graphics_ready >/dev/null
-[[ $("$tool" aux rd 0x100 2) =~ ^14[[:space:]]84[[:space:]]*$ ]]
+[[ $("$tool" aux rd 0x100 2) =~ ^${firmware_rate}[[:space:]]84[[:space:]]*$ ]]
 # The firmware's active AUX path did not reliably return EDID over I2C.
 # This machine is configured for the ARZOPA on the tested USB-C port.
+echo "Verified incoming rate $firmware_rate for $1"
 echo "Using the saved ARZOPA EDID on the configured USB-C port."
 dmub=$(reg 36a3)
 if (( (dmub & 3) != 3 )); then
@@ -160,7 +163,7 @@ if (( (dmub & 3) != 3 )); then
     dmub=$(reg 36a3)
     (( (dmub & 3) == 3 ))
     [[ $(/usr/bin/python3 "$here/display-topology.py") == usb-c-primary ]]
-    [[ $("$tool" aux rd 0x100 2) =~ ^14[[:space:]]84[[:space:]]*$ ]]
+    [[ $("$tool" aux rd 0x100 2) =~ ^${firmware_rate}[[:space:]]84[[:space:]]*$ ]]
 fi
 
 original_stream=$(reg 58cc)
@@ -190,16 +193,38 @@ tail -r "$work/snapshot" > "$work/restore"
 awk 'NR == FNR {pipe[$1]=1; next} $1 in pipe' "$work/pattern" "$work/restore" > "$work/pattern-restore"
 
 measure_refresh() {
-    local before after
-    before=$(reg 508c)
-    sleep 2
-    after=$(reg 508c)
-    frames=$(( (after - before) & 0xffffff ))
-    printf 'OTG1 advanced %d frames in two seconds.\n' "$frames"
+    frames=$(/usr/bin/python3 -I - "$phxctl" <<'ENDPY'
+import time,subprocess,sys,re
+def sample():
+    start=time.monotonic()
+    raw=subprocess.check_output([sys.argv[1],'regs','0x508c'],timeout=3,text=True)
+    end=time.monotonic()
+    m=re.search(r'(?im)^0x0*508c:\s+(0x[0-9a-f]+)\s*$',raw)
+    if not m or end-start>.15: raise ValueError('uncertain counter read')
+    return int(m[1],16),(start+end)/2
+def rate(a,b):
+    ticks=(b[0]-a[0])&0xffffff
+    elapsed=b[1]-a[1]
+    if not 1.9<=elapsed<=6: raise ValueError('sample timing')
+    print('OTG1 advanced %d frames in %.3f seconds (%.2f Hz)'%(ticks,elapsed,ticks/elapsed),file=sys.stderr)
+    return round(2*ticks/elapsed)
+for attempt in range(3):
+    try:
+        a=sample()
+        time.sleep(2)
+        frames=rate(a,sample())
+        if 275<=frames<=304 or attempt==2:
+            print(frames)
+            break
+    except (ValueError,subprocess.SubprocessError) as err:
+        print(err,file=sys.stderr)
+else: sys.exit(1)
+ENDPY
+    ) || return 1
 }
 
 check_refresh() {
-    measure_refresh
+    measure_refresh || return 1
     (( frames >= 275 && frames <= 304 ))
 }
 
@@ -257,7 +282,7 @@ encoder_touched=1
 write_reg 58cc "$blank"
 wait_stream 0
 if (( train_hbr )); then
-    # Training changes the transmitter itself, so cleanup must retrain HBR2
+    # Training changes the transmitter itself, so cleanup must retrain the incoming rate
     # before replaying the firmware register snapshot, even after an error.
     link_retraining=1
     write_reg 5871 0x30000800
@@ -287,7 +312,55 @@ if (( desktop )); then
     check_refresh
     echo "The USB-C-only 1080p144 desktop framebuffer is online."
     misses=0
+
+    wake_log=/var/log/phxwake.log
+    wake_size=$(stat -f %z "$wake_log" || echo 0)
     while (( misses < 3 )); do
+        size=$(stat -f %z "$wake_log" || echo 0)
+        if (( size > wake_size )); then
+            changes=$(tail -c "+$((wake_size+1))" "$wake_log" 2>/dev/null || true)
+            if [[ $changes == *'phxwaked: system has powered on'* ]]; then
+                misses=0
+                echo "== $(date) USB-C system wake detected"
+                # Never replay a previous boot's register snapshot after S4.
+                mutated=0
+                for ((i=0;i<30;i++)); do
+                    changes=$(tail -c "+$((wake_size+1))" "$wake_log" 2>/dev/null || true)
+                    [[ $changes == *'done in '*'GRBM_STATUS'* || $changes == *'GPU still up'* ]] && break
+                    sleep 1
+                done
+                wake_size=$(stat -f %z "$wake_log" || echo 0)
+                if (( i == 30 )); then
+                    echo "GPU recovery timeout"
+                    continue
+                fi
+                for ((i=0;i<20;i++)); do
+                    route=$(/usr/bin/python3 "$here/display-topology.py" 2>/dev/null || echo unknown)
+                    link=$("$tool" aux rd 0x100 2 2>/dev/null || true)
+                    state=$("$runtime/fb1cfg" show 2>/dev/null || true)
+                    echo "Wake probe $i route=$route link=$link state=$state"
+                    wake_arg=--startup
+                    if [[ $link =~ ^0a[[:space:]]84[[:space:]]*$ ]]; then wake_arg=--wake-hbr; fi
+                    if [[ $route == usb-c-primary && $link =~ ^(14|0a)[[:space:]]84[[:space:]]*$ &&
+                        ( $state == "online 1 "* || $state == "online 0 "* ) ]] && graphics_ready >/dev/null; then
+                        if [[ $state == "online 1 "* ]]; then
+                            "$runtime/fb1cfg" offline || break
+                        fi
+                        [[ $("$runtime/fb1cfg" show) == "online 0 "* ]] || break
+                        echo "Restarting USB-C from firmware after S4"
+                        trap - EXIT INT TERM
+                        rmdir "$lock" || exit 1
+                        rm -rf "$work"
+                        exec /bin/bash "$here/usb-c-primary.sh" "$wake_arg"
+                    fi
+                    sleep 1
+                done
+                echo "No verified firmware handoff, skipping modeset"
+                continue
+            fi
+        fi
+        wake_size=$size
+
         sleep 1
         sense=$(reg 53ec) || continue
         if (( sense & 0x02 )); then misses=0; else (( misses += 1 )); fi
