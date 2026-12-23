@@ -54,9 +54,16 @@ wait_stream() {
     return 1
 }
 
+restore_pacing() {
+    if [[ ${pacing_changed:-0} == 1 ]]; then
+        /usr/sbin/sysctl -w debug.nvaccel_iop_vsync=1 || echo "Could not restore frame pacing"
+        pacing_changed=0
+    fi
+}
 cleanup() {
     local rc=$? address value failed=0
     trap - EXIT INT TERM
+    restore_pacing
     if (( mutated )); then
         if (( desktop_online )); then "$runtime/fb1cfg" offline || failed=1; fi
         if (( encoder_touched )); then
@@ -311,6 +318,11 @@ if (( desktop )); then
     wait_stream 65536
     check_refresh
     echo "The USB-C-only 1080p144 desktop framebuffer is online."
+    if [[ $("$runtime/fb1cfg" show 2>/dev/null || true) == "online 1 "*"144.000 Hz"* ]] &&
+       [[ $(/usr/sbin/sysctl -n debug.nvaccel_iop_vsync 2>/dev/null || true) == 1 ]] &&
+       /usr/sbin/sysctl -w debug.nvaccel_iop_vsync=0; then
+        pacing_changed=1
+    fi
     misses=0
 
     wake_log=/var/log/phxwake.log
@@ -348,6 +360,7 @@ if (( desktop )); then
                         fi
                         [[ $("$runtime/fb1cfg" show) == "online 0 "* ]] || break
                         echo "Restarting USB-C from firmware after S4"
+                        restore_pacing
                         trap - EXIT INT TERM
                         rmdir "$lock" || exit 1
                         rm -rf "$work"

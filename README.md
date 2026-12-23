@@ -158,6 +158,17 @@ automatic USB-C-only path uses the saved ARZOPA EDID and expects the validated
 board runtime, firmware, timing plans, and VBIOS described in the installation
 guide.
 
+**Pointer responsiveness on USB-C only.** Once the ARZOPA is online at
+1920×1080 and 144 Hz, the startup script sets `debug.nvaccel_iop_vsync=0`
+to skip the driver's extra wait for frame completion. This improved mouse
+targeting on the test machine. The monitor still runs at 144 Hz. The script
+restores the previous setting on normal cleanup if it changed it. DisplayPort
+and dual-display startup retain their existing settings.
+
+If you notice tearing or uneven scrolling, run
+`sudo sysctl -w debug.nvaccel_iop_vsync=1` to restore frame pacing for the
+current session. The next USB-C-only 144 Hz activation reapplies the tweak.
+
 Build the menu-bar app as your logged-in user with
 `tools/aubox-displays/build.sh "/Library/Application Support/AuBox Displays"`.
 Run [the login item installer](tools/aubox-displays/install-login-item.sh) if
